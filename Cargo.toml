@@ -6,6 +6,15 @@ rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/marmot-protocol/rmls"
 description = "Clean-room, #![forbid(unsafe_code)], Sans-I/O RFC 9420 MLS + draft-ietf-mls-extensions-11 library"
+exclude = [
+    "AGENTS.md",
+    "docs/**",
+    "fixtures/ietf",
+    "fixtures/ietf/**",
+    "formal/**",
+    "scripts/**",
+    "tests/fuzz_coverage_replay.rs",
+]
 
 [features]
 default = []

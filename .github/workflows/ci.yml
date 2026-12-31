@@ -5,13 +5,19 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: '1.100.1'
           components: clippy
       - name: Verify zero proc-macros in rmls normal dependency tree
         run: |
@@ -32,8 +38,12 @@ jobs:
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo clippy --all-targets --features libcrux-pq -- -D warnings
-      - name: Fetch & verify IETF RFC 9420 test vectors
-        run: ./scripts/fetch-vectors.sh
+      - name: Verify reproducible cargo package list before & after fetching vectors
+        run: |
+          cargo package --locked --list > /tmp/pkg_clean.list
+          ./scripts/fetch-vectors.sh
+          cargo package --locked --list > /tmp/pkg_fetched.list
+          diff -u /tmp/pkg_clean.list /tmp/pkg_fetched.list
       - name: Test debug (default + libcrux-pq, incl. 256 KiB stack & PQ KATs)
         run: |
           cargo test
@@ -48,22 +58,31 @@ jobs:
   formal-verification:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-java@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: '1.100.1'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '21'
-      - name: Install Lean 4 (elan) & tla2tools.jar
+      - name: Install pinned Lean 4 (elan v4.2.0) & tla2tools.jar (v1.8.0) with SHA-256 verification
         run: |
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain stable
+          curl -sSfL -o /tmp/elan-init.sh \
+            https://raw.githubusercontent.com/leanprover/elan/861dbdae27298421f11eb345f34ccee86f4a8c7e/elan-init.sh
+          echo "4bacca9502cb89736fe63d2685abc2947cfbf34dc87673504f1bb4c43eda9264  /tmp/elan-init.sh" | sha256sum -c -
+          sh /tmp/elan-init.sh -y --default-toolchain stable
+          rm -f /tmp/elan-init.sh
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           mkdir -p "$HOME/.local/share/rmls-tools"
           curl -sSfL -o "$HOME/.local/share/rmls-tools/tla2tools.jar" \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-      - name: Install Kani verifier
+          echo "649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf  $HOME/.local/share/rmls-tools/tla2tools.jar" | sha256sum -c -
+      - name: Install pinned Kani verifier (0.69.0)
         run: |
-          cargo install --locked kani-verifier
+          cargo install --locked kani-verifier --version 0.69.0
           cargo kani setup
       - name: Run Lean 4 + TLA+/TLC + live trace refinement + Kani
         run: ./scripts/check-formal.sh
@@ -71,18 +90,24 @@ jobs:
   fuzz-replay:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
-      - name: Install cargo-fuzz
-        run: cargo install --locked cargo-fuzz
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+      - name: Install pinned cargo-fuzz (0.13.2)
+        run: cargo install --locked cargo-fuzz --version 0.13.2
       - name: Replay curated fuzz corpora & coverage assertions (both backends)
         run: ./scripts/fuzz-replay.sh
 
   interop:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: '1.100.1'
       - name: Run cross-implementation differential interop (rmls-rc <-> rmls-libcrux <-> OpenMLS <-> mls-rs)
         env:
           RMLS_INTEROP_ROUNDS: "15"

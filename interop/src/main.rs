@@ -116,10 +116,12 @@ fn scenario_mixed_5way_and_ghost_parent(suite: u16) {
     peers.push(p0);
 
     // Add all remaining peers one by one, rotating committer across implementations
+    let mut committers_used = std::collections::BTreeSet::new();
     for (idx, &k) in kinds.iter().enumerate().skip(1) {
         let mut newcomer = spawn(k, suite, format!("peer-{idx}").as_bytes(), 100 + idx as u64);
         let kp = newcomer.create_key_package();
-        let committer = idx % peers.len();
+        let committer = (idx - 1) % peers.len();
+        committers_used.insert(committer);
         let bundle = peers[committer].commit_add(&kp, false);
         for (pi, peer) in peers.iter_mut().enumerate() {
             if pi != committer {
@@ -129,6 +131,12 @@ fn scenario_mixed_5way_and_ghost_parent(suite: u16) {
         newcomer.join_welcome(bundle.welcome_wire.as_ref().expect("welcome"));
         peers.push(newcomer);
         verify_convergence(&mut peers, &format!("suite-{suite:04x}-add-{idx}"));
+    }
+    if kinds.len() >= 3 {
+        assert!(
+            committers_used.len() >= 2,
+            "mixed-group Add must rotate across at least 2 committers (used: {committers_used:?})"
+        );
     }
 
     // Updates from each peer (both public and private)
@@ -229,7 +237,11 @@ fn scenario_self_remove(suite: u16) {
             ),
         );
     }
-    println!("PASS SelfRemove 4-way matrix suite={suite:#06x}");
+    let trio_names = trio.iter().map(|k| k.name()).collect::<Vec<_>>().join("+");
+    println!(
+        "PASS SelfRemove {}-way matrix ({trio_names}) suite={suite:#06x}",
+        trio.len()
+    );
 }
 
 fn scenario_fork_convergence(suite: u16) {
@@ -351,7 +363,10 @@ fn scenario_update_proposal_and_gce(suite: u16) {
 
     let mut peers: Vec<Box<dyn InteropPeer>> = vec![Box::new(rmls_p), omls_p, zmls_p];
     verify_convergence(&mut peers, &format!("update-proposal-gce-{suite:04x}"));
-    println!("PASS propose_update + GCE UpdatePath interop (rmls <-> OpenMLS <-> zmls) suite={suite:#06x}");
+    println!(
+        "PASS propose_update + GCE UpdatePath interop (rmls-rc <-> OpenMLS <-> {}) suite={suite:#06x}",
+        third_kind.name()
+    );
 }
 
 fn scenario_reinit_cross_suite() {
@@ -933,7 +948,12 @@ fn scenario_real_private_commits_from_peers(suite: u16) {
         verify_convergence(&mut mpeers, &format!("priv-mlsrs-{suite:04x}"));
     }
 
-    println!("PASS real PrivateMessage commits from OpenMLS/mls-rs -> rmls suite={suite:#06x}");
+    let senders = if suite == 0x0001 || suite == 0x0003 {
+        "OpenMLS/mls-rs"
+    } else {
+        "OpenMLS"
+    };
+    println!("PASS real PrivateMessage commits from {senders} -> rmls suite={suite:#06x}");
 }
 
 fn scenario_draft11_external_commit(suite: u16) {

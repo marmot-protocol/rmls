@@ -334,8 +334,10 @@ impl<P: CryptoProvider> Group<P> {
         })
     }
 
-    /// Join an existing group from an `MLSMessage(Welcome)` or raw `Welcome` bytes.
-    /// Pass `now_secs: Some(ts)` to enforce leaf lifetime validation on the Welcome ratchet tree.
+    /// Join an existing group from an `MLSMessage(Welcome)` or raw `Welcome` bytes without
+    /// wall-clock leaf lifetime validation (`now_secs = None`, suitable for historical catch-up).
+    /// Use [`Self::join_from_welcome_at`] to pass an explicit `Some(now_secs)` timestamp, or
+    /// [`Self::join_from_welcome_with_revision`] when also restoring a monotonic revision floor.
     pub fn join_from_welcome(
         welcome_bytes: &[u8],
         kp: &KeyPackage,
@@ -583,6 +585,11 @@ impl<P: CryptoProvider> Group<P> {
         for l in 0..max_leaves {
             let old = old_tree.leaf(l);
             let new = new_tree.leaf(l);
+            if let (Some(a), Some(b)) = (old, new)
+                && core::ptr::eq(a, b)
+            {
+                continue;
+            }
             if old != new {
                 out.push(LeafChange {
                     leaf_index: l,
@@ -598,7 +605,12 @@ impl<P: CryptoProvider> Group<P> {
         if self.config.max_past_epochs == 0 {
             return Vec::new();
         }
-        let mut out = self.past_epochs.clone();
+        // Only clone the newest `max_past_epochs - 1` retained entries so an expired oldest
+        // PastEpochState (and its SecretTree) is never cloned just to be dropped (#25).
+        let keep_prior = self.config.max_past_epochs - 1;
+        let start = self.past_epochs.len().saturating_sub(keep_prior);
+        let mut out = Vec::with_capacity(self.past_epochs.len() - start + 1);
+        out.extend_from_slice(&self.past_epochs[start..]);
         let members: Vec<PastEpochMember> = self
             .members()
             .map(|(leaf_index, leaf)| PastEpochMember {
@@ -617,9 +629,6 @@ impl<P: CryptoProvider> Group<P> {
             secret_tree: self.secret_tree.clone(),
             resumption_psk: self.epoch_secrets.resumption_psk.clone(),
         });
-        while out.len() > self.config.max_past_epochs {
-            out.remove(0);
-        }
         out
     }
 

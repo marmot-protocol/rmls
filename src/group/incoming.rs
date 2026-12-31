@@ -304,7 +304,7 @@ impl<P: CryptoProvider> Group<P> {
                 self.queue.check_can_add(&item)?;
                 self.secret_tree
                     .commit_receive_key::<P>(unprot.ratchet_plan)?;
-                self.queue.add(item)?;
+                self.queue.push_checked(item);
                 self.revision = next_rev;
                 Ok(ProcessedMessage::Proposal {
                     sender: unprot.auth_content.content.sender,

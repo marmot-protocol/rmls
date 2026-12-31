@@ -223,7 +223,7 @@ impl<P: CryptoProvider> Group<P> {
             .collect();
         proposals.push(Proposal::PreSharedKey(psk_id.clone()));
 
-        let staged = new_group.create_commit(
+        let mut staged = new_group.create_commit(
             proposals,
             false,
             aad,
@@ -238,7 +238,7 @@ impl<P: CryptoProvider> Group<P> {
             },
             rng,
         )?;
-        let welcome = staged.welcome.clone().ok_or(Error::ReInitError)?;
+        let welcome = staged.welcome.take().ok_or(Error::ReInitError)?;
         new_group.merge_staged_commit(staged)?;
         Ok((new_group, welcome))
     }

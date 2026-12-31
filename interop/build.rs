@@ -30,6 +30,10 @@ fn main() {
         "cargo:rerun-if-changed={}",
         zmls_dir.join("interop/bridge.zig").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        zmls_dir.join("src").display()
+    );
 
     let status = Command::new("zig")
         .args([

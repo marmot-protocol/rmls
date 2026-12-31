@@ -182,24 +182,30 @@ impl<P: CryptoProvider> Group<P> {
             (w, None)
         };
 
-        let mut q_clone = self.queue.clone();
-        if is_self_remove {
-            q_clone.record_own_self_remove(prop_ref.clone(), self.own_leaf)?;
-        } else {
-            q_clone.add(PendingProposal {
-                reference: prop_ref.clone(),
-                sender: Sender::Member(self.own_leaf),
-                proposal,
-            })?;
-            if let Some(sk) = update_sk {
-                q_clone.record_own_update_key(prop_ref.clone(), sk)?;
-            }
+        // Validate queue & update-key capacity BEFORE committing send key (zero queue clone, #36).
+        let item = PendingProposal {
+            reference: prop_ref.clone(),
+            sender: Sender::Member(self.own_leaf),
+            proposal: if is_self_remove {
+                Proposal::SelfRemove
+            } else {
+                proposal
+            },
+        };
+        self.queue.check_can_add(&item)?;
+        if update_sk.is_some() {
+            self.queue.check_can_record_update_key(&prop_ref)?;
         }
 
         if let Some(plan) = send_plan {
             self.secret_tree.commit_send_key::<P>(plan)?;
         }
-        self.queue = q_clone;
+        self.queue.push_checked(item);
+        if is_self_remove {
+            self.queue.own_self_remove = Some((prop_ref.clone(), self.own_leaf));
+        } else if let Some(sk) = update_sk {
+            self.queue.record_own_update_key_checked(prop_ref.clone(), sk);
+        }
         self.revision = next_rev;
         Ok((wire, prop_ref))
     }

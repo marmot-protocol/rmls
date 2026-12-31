@@ -335,16 +335,25 @@ impl ProposalQueue {
         if sender_count >= MAX_PENDING_PER_SENDER {
             return Err(Error::LimitExceeded);
         }
-        let new_bytes = item.proposal.to_bytes()?.len() + item.reference.len() + 16;
-        let cur_bytes: usize = self
-            .pending
-            .iter()
-            .map(|p| p.proposal.to_bytes().map_or(0, |b| b.len()) + p.reference.len() + 16)
-            .sum();
+        let new_bytes = Writer::encoded_len(&item.proposal)?
+            .saturating_add(item.reference.len())
+            .saturating_add(16);
+        let mut cur_bytes = 0usize;
+        for p in &self.pending {
+            let plen = Writer::encoded_len(&p.proposal)?;
+            cur_bytes = cur_bytes
+                .saturating_add(plen)
+                .saturating_add(p.reference.len())
+                .saturating_add(16);
+        }
         if cur_bytes.saturating_add(new_bytes) > MAX_PENDING_BYTES {
             return Err(Error::LimitExceeded);
         }
         Ok(())
+    }
+
+    pub(crate) fn push_checked(&mut self, item: PendingProposal) {
+        self.pending.push(item);
     }
 
     pub fn add(&mut self, item: PendingProposal) -> Result<()> {
@@ -368,24 +377,44 @@ impl ProposalQueue {
         Ok(())
     }
 
-    pub fn record_own_update_key(
+    pub(crate) fn check_can_record_update_key(&self, reference: &[u8]) -> Result<()> {
+        if self
+            .pending_update_keys
+            .iter()
+            .any(|(r, _)| r.as_slice() == reference)
+        {
+            return Ok(());
+        }
+        if self.pending_update_keys.len() >= MAX_PENDING_PER_SENDER {
+            return Err(Error::LimitExceeded);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_own_update_key_checked(
         &mut self,
         reference: Vec<u8>,
         sk: crate::types::SecretArray<32>,
-    ) -> Result<()> {
+    ) {
         if let Some(entry) = self
             .pending_update_keys
             .iter_mut()
             .find(|(r, _)| *r == reference)
         {
             *entry.1 = sk;
-            return Ok(());
-        }
-        if self.pending_update_keys.len() >= MAX_PENDING_PER_SENDER {
-            return Err(Error::LimitExceeded);
+            return;
         }
         self.pending_update_keys.push((reference, Box::new(sk)));
         self.pending_update_keys.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    pub fn record_own_update_key(
+        &mut self,
+        reference: Vec<u8>,
+        sk: crate::types::SecretArray<32>,
+    ) -> Result<()> {
+        self.check_can_record_update_key(&reference)?;
+        self.record_own_update_key_checked(reference, sk);
         Ok(())
     }
 

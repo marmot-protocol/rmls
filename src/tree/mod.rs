@@ -195,9 +195,16 @@ impl RatchetTree {
     }
 
     pub fn add_leaf(&mut self, leaf: LeafNode) -> Result<u32> {
+        let mut cursor = 0u32;
+        self.add_leaf_from(leaf, &mut cursor)
+    }
+
+    /// Insert `leaf` at the first blank leaf slot at or after `*cursor`, advancing `*cursor`
+    /// past the chosen slot (avoids `O(N^2)` rescanning from leaf 0 on batched `Add`s, #24).
+    pub(crate) fn add_leaf_from(&mut self, leaf: LeafNode, cursor: &mut u32) -> Result<u32> {
         let n_leaves = self.n_leaves();
         let mut free_leaf = None;
-        for i in 0..n_leaves {
+        for i in (*cursor).min(n_leaves)..n_leaves {
             if self.nodes[(i * 2) as usize].is_none() {
                 free_leaf = Some(i);
                 break;
@@ -217,6 +224,7 @@ impl RatchetTree {
                 n_leaves
             }
         };
+        *cursor = idx.saturating_add(1);
         let leaf_node = tree_math::leaf_to_node(idx)?;
         self.nodes[leaf_node as usize] = Some(Arc::new(Node::Leaf(leaf)));
         for p in tree_math::direct_path(leaf_node, self.n_leaves())? {

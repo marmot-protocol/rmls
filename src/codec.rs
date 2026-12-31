@@ -257,19 +257,44 @@ impl<'a> Reader<'a> {
 #[derive(Debug, Default, Clone)]
 pub struct Writer {
     buf: Vec<u8>,
+    counting: bool,
+    counted_len: usize,
 }
 
 impl Writer {
     #[inline]
     pub fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self {
+            buf: Vec::new(),
+            counting: false,
+            counted_len: 0,
+        }
     }
 
     #[inline]
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             buf: Vec::with_capacity(cap),
+            counting: false,
+            counted_len: 0,
         }
+    }
+
+    /// Zero-allocation byte-counting writer for exact wire-length queries.
+    #[inline]
+    pub fn counting() -> Self {
+        Self {
+            buf: Vec::new(),
+            counting: true,
+            counted_len: 0,
+        }
+    }
+
+    /// Compute the exact RFC 9420 wire length of any `Encode` value without allocating.
+    pub fn encoded_len<T: Encode + ?Sized>(val: &T) -> Result<usize> {
+        let mut w = Self::counting();
+        val.encode(&mut w)?;
+        Ok(w.len())
     }
 
     #[inline]
@@ -279,12 +304,16 @@ impl Writer {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.buf.len()
+        if self.counting {
+            self.counted_len
+        } else {
+            self.buf.len()
+        }
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
+        self.len() == 0
     }
 
     #[inline]
@@ -294,33 +323,64 @@ impl Writer {
 
     #[inline]
     pub fn write_u8(&mut self, v: u8) {
-        self.buf.push(v);
+        if self.counting {
+            self.counted_len = self.counted_len.saturating_add(1);
+        } else {
+            self.buf.push(v);
+        }
     }
 
     #[inline]
     pub fn write_u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_be_bytes());
+        if self.counting {
+            self.counted_len = self.counted_len.saturating_add(2);
+        } else {
+            self.buf.extend_from_slice(&v.to_be_bytes());
+        }
     }
 
     #[inline]
     pub fn write_u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_be_bytes());
+        if self.counting {
+            self.counted_len = self.counted_len.saturating_add(4);
+        } else {
+            self.buf.extend_from_slice(&v.to_be_bytes());
+        }
     }
 
     #[inline]
     pub fn write_u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_be_bytes());
+        if self.counting {
+            self.counted_len = self.counted_len.saturating_add(8);
+        } else {
+            self.buf.extend_from_slice(&v.to_be_bytes());
+        }
     }
 
     #[inline]
     pub fn write_bytes(&mut self, b: &[u8]) {
-        self.buf.extend_from_slice(b);
+        if self.counting {
+            self.counted_len = self.counted_len.saturating_add(b.len());
+        } else {
+            self.buf.extend_from_slice(b);
+        }
     }
 
     pub fn write_varint(&mut self, len: usize) -> Result<()> {
         let v = u32::try_from(len).map_err(|_| Error::LengthOverflow)?;
         if v > MAX_VARINT {
             return Err(Error::LengthOverflow);
+        }
+        if self.counting {
+            let n = if v < 64 {
+                1
+            } else if v < 16_384 {
+                2
+            } else {
+                4
+            };
+            self.counted_len = self.counted_len.saturating_add(n);
+            return Ok(());
         }
         if v < 64 {
             self.buf.push(v as u8);
@@ -336,11 +396,19 @@ impl Writer {
 
     pub fn write_opaque(&mut self, b: &[u8]) -> Result<()> {
         self.write_varint(b.len())?;
-        self.buf.extend_from_slice(b);
+        self.write_bytes(b);
         Ok(())
     }
 
     pub fn write_sub(&mut self, f: impl FnOnce(&mut Writer) -> Result<()>) -> Result<()> {
+        if self.counting {
+            let mut sub = Writer::counting();
+            f(&mut sub)?;
+            let sub_len = sub.len();
+            self.write_varint(sub_len)?;
+            self.counted_len = self.counted_len.saturating_add(sub_len);
+            return Ok(());
+        }
         let mut sub = Writer::new();
         f(&mut sub)?;
         self.write_opaque(sub.as_slice())

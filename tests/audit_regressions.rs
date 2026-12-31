@@ -926,10 +926,10 @@ fn test_256kib_stack_all_suites<P: CryptoProvider>() {
     }
 }
 
-/// Regression 8: Export a live `rmls` multi-step execution trace and verify genuine step-by-step
-/// Real 3-member live Rust -> TLA+ refinement against `INSTANCE RmlsGroup`:
-/// extracts EVERY TLA+ state variable directly from real `Group` + `decode_snapshot`
-/// (zero hardcoded fields!) across out-of-order decrypt, replay refusal, `NonzeroPadding`
+/// Regression 8: Export a live 3-member `0x0020` (`RustCryptoProvider`) `rmls` execution trace and
+/// verify step-by-step refinement against `INSTANCE RmlsGroup` (`MaxRev = 20`): extracts live
+/// group/snapshot state directly (projecting decoded snapshot fields and driver-assigned tree IDs
+/// onto the abstract TLA+ variables) across out-of-order decrypt, replay refusal, `NonzeroPadding`
 /// zero-burn, `SelfRemove` + `clear_pending`, competing commits (stale merge rejection),
 /// private commit, delayed past-epoch decrypt, and `ReInit` suspension!
 #[test]

@@ -1872,3 +1872,294 @@ fn audit_7model_recheck_rustcrypto() {
 fn audit_7model_recheck_libcrux_pq() {
     run_dual_recheck_regressions::<LibcruxPqProvider>();
 }
+
+fn run_issue_triage_regressions<P: CryptoProvider>() {
+    let suite = CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519;
+    let pq_suite = CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
+    let mut rng = DetRng(0x1550_2026_0001);
+    let no_psks = |_: &PreSharedKeyId| None;
+
+    // 1. #23 & #36: Writer::encoded_len exact byte-length parity, 64-proposal batch send/receive
+    //    (without queue cloning), atomic limit rejection, and snapshot roundtrip
+    {
+        let (mut alice, mut bob, _, _) = make_pair::<P>(pq_suite, &mut rng, vec![], vec![]);
+        let mut sent_refs = Vec::new();
+        for i in 0..64u8 {
+            let mut s = [0u8; 32];
+            rng.fill_bytes(&mut s);
+            let (kp, _) = Group::<P>::create_key_package(
+                pq_suite,
+                Credential::Basic(vec![b'u', i]),
+                &s,
+                full_caps(pq_suite),
+                default_lt(),
+                vec![],
+                vec![],
+                &mut rng,
+            )
+            .unwrap();
+            let prop = Proposal::Add(Box::new(kp));
+            assert_eq!(
+                Writer::encoded_len(&prop).unwrap(),
+                prop.to_bytes().unwrap().len(),
+                "Writer::encoded_len must match Proposal::to_bytes().len()"
+            );
+            let as_priv = i % 2 == 1;
+            let (wire, pref) = alice.send_proposal(prop, vec![], as_priv, &mut rng).unwrap();
+            let ProcessedMessage::Proposal { reference, .. } = bob
+                .process_message(&wire, Some(2000), &no_psks)
+                .unwrap()
+            else {
+                panic!("expected Proposal");
+            };
+            assert_eq!(reference, pref);
+            sent_refs.push(pref);
+        }
+        // 65th proposal from same sender hits MAX_PENDING_PER_SENDER atomically (no rev/queue change)
+        let rev_before = alice.revision();
+        let len_before = alice.pending_proposals().len();
+        let mut s_extra = [0u8; 32];
+        rng.fill_bytes(&mut s_extra);
+        let (kp_extra, _) = Group::<P>::create_key_package(
+            pq_suite,
+            Credential::Basic(b"extra".to_vec()),
+            &s_extra,
+            full_caps(pq_suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(
+            alice
+                .send_proposal(Proposal::Add(Box::new(kp_extra)), vec![], true, &mut rng)
+                .err(),
+            Some(Error::LimitExceeded)
+        );
+        assert_eq!(alice.revision(), rev_before);
+        assert_eq!(alice.pending_proposals().len(), len_before);
+        // Snapshot & verified restore preserve all 64 queued proposals identically
+        let mac = [0x44u8; 32];
+        let snap = bob.snapshot(&mac).unwrap();
+        let bob_r = Group::<P>::restore_verified(&snap, &mac, Some(bob.group_id()), bob.revision(), 0)
+            .unwrap();
+        assert_eq!(bob_r.pending_proposals().len(), 64);
+        assert_eq!(bob_r.snapshot(&mac).unwrap().as_slice(), snap.as_slice());
+    }
+
+    // 2. #24 & #37: Batched Adds after Removals reuse blank slots in ascending order via forward cursor,
+    //    and collect_leaf_changes reports exact diff across shared & distinct-allocation trees
+    {
+        let (mut alice, mut bob, _, _) = make_pair::<P>(suite, &mut rng, vec![], vec![]);
+        let mut seeds = [[0u8; 32]; 7];
+        for s in &mut seeds {
+            rng.fill_bytes(s);
+        }
+        let make_kp = |seed: &[u8; 32], name: &[u8], r: &mut DetRng| {
+            Group::<P>::create_key_package(
+                suite,
+                Credential::Basic(name.to_vec()),
+                seed,
+                full_caps(suite),
+                default_lt(),
+                vec![],
+                vec![],
+                r,
+            )
+            .unwrap()
+        };
+        let (kp2, _) = make_kp(&seeds[0], b"m2", &mut rng);
+        let (kp3, _) = make_kp(&seeds[1], b"m3", &mut rng);
+        let st_grow = alice
+            .create_commit(
+                vec![Proposal::Add(Box::new(kp2)), Proposal::Add(Box::new(kp3))],
+                false,
+                vec![],
+                false,
+                Some(2000),
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        let grow_wire = st_grow.commit_message.clone().unwrap();
+        alice.merge_staged_commit(st_grow).unwrap();
+        let ProcessedMessage::StagedCommit(b_grow) = bob
+            .process_message(&grow_wire, Some(2000), &no_psks)
+            .unwrap()
+        else {
+            panic!("expected commit");
+        };
+        bob.merge_staged_commit(*b_grow).unwrap();
+
+        // Remove leaves 2 and 3, and batch-Add 5 new members in one Commit!
+        // Blank slots 2 and 3 must be reused first, then slots 4, 5, 6 after tree growth.
+        let mut batch_kps = Vec::new();
+        for (i, seed) in seeds[2..7].iter().enumerate() {
+            batch_kps.push(make_kp(seed, format!("new-{i}").as_bytes(), &mut rng));
+        }
+        let mut props = vec![Proposal::Remove(2), Proposal::Remove(3)];
+        for (kp, _) in &batch_kps {
+            props.push(Proposal::Add(Box::new(kp.clone())));
+        }
+        let st_batch = alice
+            .create_commit(props, false, vec![], false, Some(2000), &no_psks, &mut rng)
+            .unwrap();
+        assert_eq!(st_batch.added_leaves, vec![2, 3, 4, 5, 6]);
+        // Unchanged leaf 1 (Bob) must NOT appear in leaf_changes; leaf 0 (Alice UpdatePath) + 2..=6 MUST!
+        assert!(
+            !st_batch.leaf_changes.iter().any(|lc| lc.leaf_index == 1),
+            "unchanged shared leaf 1 must be skipped"
+        );
+        assert_eq!(
+            st_batch
+                .leaf_changes
+                .iter()
+                .map(|lc| lc.leaf_index)
+                .collect::<Vec<_>>(),
+            vec![0, 2, 3, 4, 5, 6]
+        );
+        let batch_wire = st_batch.commit_message.clone().unwrap();
+        let batch_welcome = st_batch.welcome.clone().unwrap();
+        alice.merge_staged_commit(st_batch).unwrap();
+        let ProcessedMessage::StagedCommit(b_batch) = bob
+            .process_message(&batch_wire, Some(2000), &no_psks)
+            .unwrap()
+        else {
+            panic!("expected commit");
+        };
+        assert_eq!(
+            b_batch
+                .leaf_changes
+                .iter()
+                .map(|lc| lc.leaf_index)
+                .collect::<Vec<_>>(),
+            vec![0, 2, 3, 4, 5, 6]
+        );
+        bob.merge_staged_commit(*b_batch).unwrap();
+        assert_eq!(
+            alice.epoch_authenticator().unwrap(),
+            bob.epoch_authenticator().unwrap()
+        );
+        for (kp, sec) in &batch_kps {
+            let joined = Group::<P>::join_from_welcome_at(
+                &batch_welcome,
+                kp,
+                sec,
+                None,
+                Some(2000),
+                GroupConfig::default(),
+                &no_psks,
+            )
+            .unwrap();
+            assert_eq!(
+                joined.epoch_authenticator().unwrap(),
+                alice.epoch_authenticator().unwrap()
+            );
+        }
+    }
+
+    // 3. #25: Past-epoch retention across max_past_epochs = 0, 1, 2 (delayed decrypt & eviction)
+    for max_past in [0usize, 1, 2] {
+        let mut sa = [0u8; 32];
+        let mut sb = [0u8; 32];
+        rng.fill_bytes(&mut sa);
+        rng.fill_bytes(&mut sb);
+        let cfg = GroupConfig {
+            max_past_epochs: max_past,
+            ..Default::default()
+        };
+        let mut alice = Group::<P>::create(
+            suite,
+            format!("past-{max_past}").into_bytes(),
+            Credential::Basic(b"alice".to_vec()),
+            &sa,
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            cfg,
+            &mut rng,
+        )
+        .unwrap();
+        let (kp_b, sec_b) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"bob".to_vec()),
+            &sb,
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        let st_add = alice
+            .create_commit(
+                vec![Proposal::Add(Box::new(kp_b.clone()))],
+                false,
+                vec![],
+                false,
+                Some(2000),
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        let w = st_add.welcome.clone().unwrap();
+        alice.merge_staged_commit(st_add).unwrap();
+        let mut bob = Group::<P>::join_from_welcome_at(
+            &w,
+            &kp_b,
+            &sec_b,
+            None,
+            Some(2000),
+            cfg,
+            &no_psks,
+        )
+        .unwrap();
+
+        // Advance through epochs 1 -> 2 -> 3 -> 4, capturing one undelivered app message per epoch
+        let mut held_msgs = Vec::new();
+        for ep in 1u64..=3 {
+            let msg = alice
+                .create_application_message(format!("ep-{ep}").as_bytes(), vec![], &mut rng)
+                .unwrap();
+            held_msgs.push((ep, msg));
+            let st = alice
+                .create_commit(vec![], false, vec![], false, Some(2000), &no_psks, &mut rng)
+                .unwrap();
+            let cw = st.commit_message.clone().unwrap();
+            alice.merge_staged_commit(st).unwrap();
+            let ProcessedMessage::StagedCommit(bst) =
+                bob.process_message(&cw, Some(2000), &no_psks).unwrap()
+            else {
+                panic!("expected commit");
+            };
+            bob.merge_staged_commit(*bst).unwrap();
+        }
+        assert_eq!(bob.epoch(), 4);
+        // Only the newest `max_past` epochs (i.e. ep > 3 - max_past) must decrypt!
+        for (ep, wire) in held_msgs {
+            let res = bob.process_message(&wire, Some(2000), &no_psks);
+            let within = (4 - ep) as usize <= max_past;
+            if within {
+                let ProcessedMessage::Application { plaintext, .. } = res.unwrap() else {
+                    panic!("expected delayed app");
+                };
+                assert_eq!(plaintext, format!("ep-{ep}").as_bytes());
+            } else {
+                assert_eq!(res.err(), Some(Error::InvalidEpoch));
+            }
+        }
+    }
+}
+
+#[test]
+fn audit_issue_triage_rustcrypto() {
+    run_issue_triage_regressions::<RustCryptoProvider>();
+}
+
+#[cfg(feature = "libcrux-pq")]
+#[test]
+fn audit_issue_triage_libcrux_pq() {
+    run_issue_triage_regressions::<LibcruxPqProvider>();
+}

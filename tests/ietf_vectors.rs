@@ -435,9 +435,11 @@ fn run_all_460_vectors<P: CryptoProvider>() {
     }
 
     // 11. messages.json (300) — strict codec roundtrip with explicit allowed-unsupported matching
-    //     and non-zero counters across all message types, ratchet_tree, and all 7 standalone proposals!
+    //     and exact decoded + skipped assertions across all 7 message fields, ratchet_tree, and all 7 proposals!
     let mut msg_decoded_counts = HashMap::<&str, usize>::new();
+    let mut msg_skipped_counts = HashMap::<&str, usize>::new();
     let mut prop_decoded_counts = HashMap::<&str, usize>::new();
+    let mut prop_skipped_counts = HashMap::<&str, usize>::new();
     let mut ratchet_tree_roundtrips = 0usize;
     let is_allowed_unsupported = |err: &rmls::types::Error| {
         matches!(
@@ -456,7 +458,9 @@ fn run_all_460_vectors<P: CryptoProvider>() {
                     assert_eq!(m.to_bytes().unwrap(), raw, "MlsMessage roundtrip mismatch on {key}");
                     *msg_decoded_counts.entry(key).or_default() += 1;
                 }
-                Err(e) if is_allowed_unsupported(&e) => {}
+                Err(e) if is_allowed_unsupported(&e) => {
+                    *msg_skipped_counts.entry(key).or_default() += 1;
+                }
                 Err(e) => panic!("unexpected decode error on messages.json {key}: {e:?}"),
             }
         };
@@ -488,7 +492,7 @@ fn run_all_460_vectors<P: CryptoProvider>() {
             Err(e) => panic!("unexpected commit decode error: {e:?}"),
         }
         // RFC 9420 messages.json stores standalone proposal payloads without the 2-byte ProposalType tag;
-        // prepend the 2-byte ProposalType so all 2,100 standalone proposals actually decode & roundtrip!
+        // prepend the 2-byte ProposalType so all 1,900 applicable proposals roundtrip (200 skipped for unsupported suites).
         for (pk, ptype) in [
             ("add_proposal", 1u16),
             ("update_proposal", 2u16),
@@ -507,21 +511,55 @@ fn run_all_460_vectors<P: CryptoProvider>() {
                     assert_eq!(p.to_bytes().unwrap(), framed, "proposal roundtrip mismatch on {pk}");
                     *prop_decoded_counts.entry(pk).or_default() += 1;
                 }
-                Err(e) if is_allowed_unsupported(&e) => {}
+                Err(e) if is_allowed_unsupported(&e) => {
+                    *prop_skipped_counts.entry(pk).or_default() += 1;
+                }
                 Err(e) => panic!("unexpected proposal decode error on {pk}: {e:?}"),
             }
         }
         total += 1;
     }
     assert_eq!(ratchet_tree_roundtrips, 300, "all 300 ratchet_tree entries must roundtrip");
-    assert_eq!(*prop_decoded_counts.get("remove_proposal").unwrap_or(&0), 300);
-    assert_eq!(*prop_decoded_counts.get("pre_shared_key_proposal").unwrap_or(&0), 300);
-    assert_eq!(*prop_decoded_counts.get("external_init_proposal").unwrap_or(&0), 300);
-    assert_eq!(*prop_decoded_counts.get("group_context_extensions_proposal").unwrap_or(&0), 300);
-    assert!(*prop_decoded_counts.get("add_proposal").unwrap_or(&0) >= 60);
-    assert!(*prop_decoded_counts.get("update_proposal").unwrap_or(&0) >= 200);
-    assert!(*prop_decoded_counts.get("re_init_proposal").unwrap_or(&0) >= 60);
-    assert_eq!(*msg_decoded_counts.get("private_message").unwrap_or(&0), 300);
+    for (key, exp_ok, exp_skip) in [
+        ("mls_welcome", 200usize, 100usize),
+        ("mls_group_info", 200, 100),
+        ("mls_key_package", 200, 100),
+        ("public_message_proposal", 200, 100),
+        ("public_message_application", 300, 0),
+        ("public_message_commit", 300, 0),
+        ("private_message", 300, 0),
+    ] {
+        assert_eq!(
+            *msg_decoded_counts.get(key).unwrap_or(&0),
+            exp_ok,
+            "unexpected decoded count for messages.json.{key}"
+        );
+        assert_eq!(
+            *msg_skipped_counts.get(key).unwrap_or(&0),
+            exp_skip,
+            "unexpected allowed-skip count for messages.json.{key}"
+        );
+    }
+    for (key, exp_ok, exp_skip) in [
+        ("add_proposal", 200usize, 100usize),
+        ("update_proposal", 300, 0),
+        ("remove_proposal", 300, 0),
+        ("pre_shared_key_proposal", 300, 0),
+        ("re_init_proposal", 200, 100),
+        ("external_init_proposal", 300, 0),
+        ("group_context_extensions_proposal", 300, 0),
+    ] {
+        assert_eq!(
+            *prop_decoded_counts.get(key).unwrap_or(&0),
+            exp_ok,
+            "unexpected decoded count for messages.json.{key}"
+        );
+        assert_eq!(
+            *prop_skipped_counts.get(key).unwrap_or(&0),
+            exp_skip,
+            "unexpected allowed-skip count for messages.json.{key}"
+        );
+    }
 
     // 12. message-protection.json (2)
     for v in load_json("message-protection.json") {

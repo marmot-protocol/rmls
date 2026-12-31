@@ -1,11 +1,11 @@
 # rmls
 
-**`rmls`** is a clean-room, `#![forbid(unsafe_code)]`, zero-proc-macro, Sans-I/O, formally verified pure-Rust implementation of
+**`rmls`** is a clean-room, `#![forbid(unsafe_code)]`, zero-proc-macro, Sans-I/O pure-Rust implementation of
 [MLS 1.0 (RFC 9420)](https://www.rfc-editor.org/rfc/rfc9420.html),
 [`draft-ietf-mls-extensions-11`](https://www.ietf.org/archive/id/draft-ietf-mls-extensions-11.html), and
-[`draft-ietf-mls-pq-ciphersuites-08`](https://www.ietf.org/archive/id/draft-ietf-mls-pq-ciphersuites-08.html).
+[`draft-ietf-mls-pq-ciphersuites-08`](https://www.ietf.org/archive/id/draft-ietf-mls-pq-ciphersuites-08.html), backed by [Lean 4 model proofs, bounded TLA+/TLC specs, and 15 Kani MIR harnesses](#formal-verification--testing).
 
-Built for predictable mobile and server deployments—including 24 MiB iOS Notification Service Extensions (NSE) and 256 KiB thread stacks—with post-quantum hybrid X-Wing + ML-DSA-44 support out of the box.
+Designed for predictable mobile and server deployments—targeting 24 MiB iOS Notification Service Extension (NSE) memory budgets and 256 KiB thread stacks—with post-quantum hybrid X-Wing + ML-DSA-44 support out of the box.
 
 ## Design Principles
 
@@ -13,8 +13,8 @@ Built for predictable mobile and server deployments—including 24 MiB iOS Notif
 - **Zero proc-macros, zero C crypto dependencies (default):** Hand-written bounded TLS codec (`codec::{Reader, Writer}`) and `Error` enum. Pure RustCrypto + Dalek default backend (43 transitive crates, 0 proc-macros); optional `--features libcrux-pq` backend swaps ML-KEM-768 to `libcrux-ml-kem` behind the same static-dispatch `CryptoProvider` trait.
 - **100% deterministic & Sans-I/O:** No sockets, no async runtime, no ambient clock or RNG (`&mut impl CryptoRng` and `now_secs: Option<u64>` are caller-supplied), and no `StorageProvider` trait.
 - **Atomic validate-first, mutate-last state machine:** Errors never leave `&mut Group` half-mutated. `NonzeroPadding` is rejected *before* signature verification and sender ratchet advance (zero ratchet burn); `Welcome` construction completes *before* local state transitions; `StagedCommit` exposes full pre-merge inspection (`LeafChange`, `committer_signature_key`, extensions, PSKs, skipped proposal refs).
-- **Single canonical Snapshot v2 & NSE wake fast path:** Versioned binary `Snapshot` v2 (`RMLS`) with domain-separated HMAC-SHA256 + external AAD binding, compact `PastEpochState`, single-pass exact-pre-sized `SecretWriter` encoding (zero heap reallocations of secrets), crash-safe `StagedCommit::export` / `import` (`RMSC`), and zero-allocation `peek_wire_header(bytes)` so mobile extensions only load the target group.
-- **Strict secret hygiene & 256 KiB stack discipline:** All key material lives in `ZeroizeOnDrop` non-`Copy` wrappers (`SecretBytes` / `SecretArray`); RFC 9420 §9.2 deletes `joiner_secret`, `welcome_secret`, `epoch_secret`, and `encryption_secret` immediately upon derivation; large PQ scratch workspaces are heap-boxed so all 4 suites pass guarded 256 KiB stack tests in both debug and release builds.
+- **Single canonical Snapshot v2 & NSE wake fast path:** Versioned binary `Snapshot` v2 (`RMLS`) with domain-separated HMAC-SHA256 + external AAD binding, compact `PastEpochState`, single-pass exact-pre-sized `SecretWriter` encoding (zero heap reallocations of secrets), crash-safe `StagedCommit::export` / `import` (`RMSC`), and zero-crypto `peek_wire_header(bytes)` so mobile extensions only load the target group.
+- **Strict secret hygiene & 256 KiB stack discipline:** All key material lives in `ZeroizeOnDrop` non-`Copy` wrappers (`SecretBytes` / `SecretArray`); RFC 9420 §9.2 deletes `joiner_secret`, `welcome_secret`, `epoch_secret`, and `encryption_secret` immediately upon derivation; large PQ scratch workspaces are heap-boxed so all 4 suites pass guarded 256 KiB stack tests in release builds (and in debug builds when the consumer workspace sets `opt-level = 2` for `ml-kem`, `ml-dsa`, and `libcrux-ml-kem`, since Cargo ignores `[profile.dev.package.*]` in dependency crates).
 
 ## Supported Cipher Suites & Extensions
 
@@ -55,7 +55,9 @@ Measured on **Apple M5 Pro** (`rustc 1.100.1`, release profile) against `OpenMLS
 | Cold release build (minimal `0x0020` bin) | **3.4 s** | 23.6 s | **6.9× faster** |
 | Stripped release binary (`0x0020`) | **686 KiB** | 2,375 KiB | **3.5× smaller** |
 | 1,000-member `0x0020` Snapshot v2 size | **7.02 MiB** | — | — |
-| 1,000-member `0x0020` isolated cold restore | **6.86 ms / 18.25 MiB footprint** (19.39 MiB max RSS) | — | Fits `< 24 MiB` iOS NSE |
+| 1,000-member `0x0020` isolated cold restore (macOS desktop) | **6.86 ms / 18.25 MiB footprint** (19.39 MiB max RSS) | — | Under 24 MiB NSE target* |
+
+*\*`examples/cold_restore_rss.rs` measures an isolated macOS desktop process (`Group::restore` time vs. whole-process RSS/footprint including file load), not a full iOS host app-extension lifecycle; hosts should measure end-to-end memory inside their target iOS NSE process.*
 
 Reproduce the isolated cold restore RSS check:
 ```sh
@@ -70,10 +72,10 @@ rm -f /tmp/rmls_1000.snap
 | Layer | Scope & Invariants Proved | Negative Mutation / Gate |
 | --- | --- | --- |
 | **Lean 4** ([formal/lean/](formal/lean/)) | Universal `TreeMath` bijections, §12.1.3 truncation & wire-tree trailing-blank / right-half theorems + exhaustive LCA/copath check (`n ≤ 32`); universal `Codec` canonical varints (`∀v < 2^30`); universal `Protocol` (`∀d` SecretTree forward erasure + TreeKEM key-ownership & `filteredCopath` owned-key delivery) | `-DwarningAsError=true`, `#print axioms` asserts **0 `sorryAx` / 0 custom axioms** (`{propext, Classical.choice, Quot.sound}`), **6/6** injected mutations caught |
-| **TLA+ / TLC** ([formal/tla/](formal/tla/)) | `RmlsGroup` (epoch monotonicity, `ConsumedEqualsDelivered` zero-burn, `SelfRemove <= 1/epoch`, competing public/private commits), `RmlsMultiMemberDS` (3-member async DS + speculative ExternalCommit isolation), `RmlsMultiGroupSnapshot` (multi-step stage → CAS → publish crash windows & host-DB contracts) | **4/4** realistic invariant-specific mutants caught + **live 3-member Rust trace refinement** (incl. real `NonzeroPadding`, `RejectStaleStaged`, delayed decrypt, `ReInit`) |
+| **TLA+ / TLC** ([formal/tla/](formal/tla/)) | `RmlsGroup` (`2` members, `MaxRev=4`: epoch monotonicity, `ConsumedEqualsDelivered` zero-burn, `SelfRemove <= 1/epoch`, competing public/private commits), `RmlsMultiMemberDS` (3-member async DS + speculative ExternalCommit isolation), `RmlsMultiGroupSnapshot` (multi-step stage → CAS → publish crash windows & host-DB contracts) | **4/4** realistic invariant-specific mutants caught + **live 3-member `0x0020` Rust trace refinement** (`MaxRev=20`, incl. `NonzeroPadding`, `RejectStaleStaged`, delayed decrypt, `ReInit`) |
 | **Kani MIR** ([src/kani_proofs.rs](src/kani_proofs.rs)) | **15 bounded model-checking proofs** directly on `rmls` Rust MIR (varints, `peek_wire_header`, `tree_math` LCA/bijections on `n ∈ 2..=8`, reuse-guard involution, non-circular 15-value RFC §13.5 & 8-value draft-11 GREASE tables, `PrivateMessage`, `SenderData`, `MessageRange`, media-type parser, stack+heap `expand_with_label`, AAD-bound Snapshot v2 MAC, `ActiveEpochSecrets`, `SecretTree::sender_data_key_nonce`) | **15/15** verified (`0` failures) |
-| **Test Vectors & Scale** ([tests/](tests/)) | **460/460** applicable IETF RFC 9420 vectors, FIPS 203/204 + X-Wing KATs, dual-backend 256 KiB guarded-stack tests (debug & release), 500 & 1,000-member `0x0020` scale tests | Dual-backend parity (`RustCryptoProvider` + `LibcruxPqProvider`) |
-| **Differential Interop** ([interop/](interop/)) | `rmls (RustCrypto)` ↔ `rmls (LibcruxPq)` ↔ `OpenMLS` ↔ `mls-rs` (plus optional `zmls` via `ZMLS_REPO`) across all 4 suites, ghost-parent removals, `SelfRemove`, ExternalCommit+Remove, non-empty GCE, External PSK, real `PrivateMessage` commits, Branch/ReInit, and randomized multi-epoch lifecycles | Wired into [CI](.github/workflows/ci.yml) |
+| **Test Vectors & Scale** ([tests/](tests/)) | **460/460** applicable IETF RFC 9420 vector rows (with per-field round-trip and allowed-skip assertions), FIPS 203/204 + X-Wing KATs, dual-backend 256 KiB guarded-stack tests (release; debug with workspace PQ `opt-level = 2`), 500 & 1,000-member `0x0020` scale tests | Dual-backend parity (`RustCryptoProvider` + `LibcruxPqProvider`) |
+| **Differential Interop** ([interop/](interop/)) | `rmls (RustCrypto)` ↔ `rmls (LibcruxPq)` ↔ `OpenMLS` (all 4 suites) ↔ `mls-rs` (`0x0001`/`0x0003`) + optional `zmls` via `ZMLS_REPO` across ghost-parent removals, `SelfRemove`, ExternalCommit+Remove, non-empty GCE, External PSK, real `PrivateMessage` commits, Branch/ReInit, and randomized multi-epoch lifecycles | Wired into [CI](.github/workflows/ci.yml) |
 | **Coverage-Guided Fuzzing** ([fuzz/](fuzz/)) | 4 `cargo-fuzz` / libFuzzer + ASan targets: `fuzz_wire_roundtrip` (all 4 suites), `fuzz_snapshot_roundtrip` (real `0x0001`/`0x0020` v2 seeds + NonzeroPadding no-burn coverage assertions), `fuzz_stateful_group` (up to 16 members, all proposals, forks, `StagedCommit::export/import`), `fuzz_differential_peers` (`rmls ↔ OpenMLS`) | Curated seed replay in CI + 5h15m nightly corpus-growing [workflow](.github/workflows/fuzz-nightly.yml) (`-max_len=65536`) |
 
 ## Quickstart
@@ -85,19 +87,25 @@ use rmls::group::{Group, GroupConfig, ProcessedMessage};
 use rmls::proposals::Proposal;
 use rmls::types::{Capabilities, CipherSuite, Credential, Lifetime};
 
-fn example(rng: &mut impl CryptoRng, now_secs: u64, storage_mac_key: &[u8; 32]) {
+fn example(
+    rng: &mut impl CryptoRng,
+    now_secs: u64,
+    alice_sig_seed: &[u8; 32],
+    bob_sig_seed: &[u8; 32],
+    storage_mac_key: &[u8; 32],
+) {
     let suite = CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
     let caps = Capabilities::default_for_suite(suite);
     let lifetime = Lifetime { not_before: now_secs - 60, not_after: now_secs + 86_400 };
 
-    // 1. Alice creates a group and Bob publishes a KeyPackage
+    // 1. Alice creates a group and Bob publishes a KeyPackage (using caller-managed identity seeds)
     let mut alice = Group::<RustCryptoProvider>::create(
         suite, b"group-1".to_vec(), Credential::Basic(b"alice".to_vec()),
-        &[1u8; 32], caps.clone(), lifetime, vec![], vec![], GroupConfig::default(), rng,
+        alice_sig_seed, caps.clone(), lifetime, vec![], vec![], GroupConfig::default(), rng,
     ).unwrap();
     let (bob_kp, bob_sec) = Group::<RustCryptoProvider>::create_key_package(
         suite, Credential::Basic(b"bob".to_vec()),
-        &[2u8; 32], caps, lifetime, vec![], vec![], rng,
+        bob_sig_seed, caps, lifetime, vec![], vec![], rng,
     ).unwrap();
 
     // 2. Alice commits adding Bob (inspect `staged` before merging!)
@@ -146,7 +154,7 @@ cargo clippy --all-targets --features libcrux-pq -- -D warnings
 cargo test --release
 cargo test --release --features libcrux-pq
 
-# Formal verification (Lean 4 + 6 mutants + 3 TLA+ models + 4 mutants + live trace + 14 Kani proofs)
+# Formal verification (Lean 4 + 6 mutants + 3 TLA+ models + 4 mutants + live trace + 15 Kani proofs)
 ./scripts/check-formal.sh
 
 # Cross-implementation differential interop (set ZMLS_REPO=/path/to/zmls to also link zmls)
@@ -156,6 +164,11 @@ cargo run --manifest-path interop/Cargo.toml --release
 ./scripts/fuzz-replay.sh
 ```
 
-## License
+> **Note for downstream consumers:**
+> - **256 KiB debug stacks:** Cargo ignores `[profile.dev.package.*]` in dependency manifests. To run `rmls` on 256 KiB stacks in **debug** builds, add `[profile.dev.package.ml-kem] opt-level = 2`, `[profile.dev.package.ml-dsa] opt-level = 2`, and (if using `libcrux-pq`) `[profile.dev.package.libcrux-ml-kem] opt-level = 2` to your workspace root `Cargo.toml` (release builds work with default settings).
+> - **Published crate packaging:** `cargo package` excludes checkout-only external fixtures (`fixtures/ietf/`, `tests/fuzz_coverage_replay.rs`, `formal/`, `scripts/`) so published packages are deterministic; run `./scripts/fetch-vectors.sh` and `./scripts/fuzz-replay.sh` from a source checkout.
 
-Licensed under the [MIT License](LICENSE).
+## Security & License
+
+- **Security disclosures:** see [SECURITY.md](SECURITY.md) for private vulnerability reporting and supported versions.
+- **License:** licensed under the [MIT License](LICENSE).

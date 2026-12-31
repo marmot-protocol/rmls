@@ -550,8 +550,9 @@ pub fn apply_commit_proposals<P: CryptoProvider>(
 
     let mut added_members = Vec::with_capacity(raw_adds.len());
     let mut added_leaf_indices = Vec::with_capacity(raw_adds.len());
+    let mut next_free_leaf = 0u32;
     for kp in raw_adds {
-        let idx = new_tree.add_leaf(kp.leaf_node.clone())?;
+        let idx = new_tree.add_leaf_from(kp.leaf_node.clone(), &mut next_free_leaf)?;
         added_leaf_indices.push(idx);
         added_members.push((idx, kp));
     }
