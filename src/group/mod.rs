@@ -7,6 +7,7 @@ mod resumption;
 mod select;
 
 pub use external::{CredentialMatcher, ExternalCommitOptions};
+pub use incoming::ProcessMessageOptions;
 
 use core::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
@@ -44,6 +45,8 @@ use crate::types::{
 pub struct GroupConfig {
     pub ratchet_limits: RatchetLimits,
     pub max_past_epochs: usize,
+    /// Block-multiple padding size for outbound `PrivateMessage` plaintext (RFC 9420 §15.1):
+    /// `0` disables padding; `N > 0` pads `PrivateMessageContent` to a multiple of `N` bytes.
     pub padding_size: usize,
     /// Whether unauthenticated `Sender::NewMemberProposal` (`Add`) proposals are accepted.
     /// Defaults to `false` so outsiders cannot queue or inject proposals without explicit host opt-in.
@@ -611,14 +614,23 @@ impl<P: CryptoProvider> Group<P> {
         Ok(())
     }
 
-    /// Serialize into single canonical MAC-authenticated Snapshot v2 bytes (empty external AAD).
-    pub fn snapshot(&self, storage_mac_key: &[u8; 32]) -> Result<Vec<u8>> {
+    /// Serialize into single canonical MAC-authenticated Snapshot v2 `SecretBytes` (empty external AAD).
+    ///
+    /// # Security
+    /// `storage_mac_key` provides **authenticity and anti-rollback integrity ONLY — NOT encryption at rest**.
+    /// Encrypt the returned `SecretBytes` with at-rest AEAD before writing to untrusted storage.
+    pub fn snapshot(&self, storage_mac_key: &[u8; 32]) -> Result<SecretBytes> {
         self.snapshot_with_aad(storage_mac_key, &[])
     }
 
     /// Single-pass zero-reallocation Snapshot v2 serialization with external `aad` MAC binding.
     /// Does NOT clone the ratchet tree, secret tree, or past epochs.
-    pub fn snapshot_with_aad(&self, storage_mac_key: &[u8; 32], aad: &[u8]) -> Result<Vec<u8>> {
+    ///
+    /// # Security
+    /// `storage_mac_key` + `aad` provides **authenticity and anti-rollback integrity ONLY — NOT
+    /// encryption at rest**. The returned `SecretBytes` contain plaintext secret keys; hosts MUST
+    /// encrypt snapshots with at-rest AEAD before persisting to untrusted storage.
+    pub fn snapshot_with_aad(&self, storage_mac_key: &[u8; 32], aad: &[u8]) -> Result<SecretBytes> {
         let view = SnapshotView {
             suite: self.suite,
             own_leaf: self.own_leaf,

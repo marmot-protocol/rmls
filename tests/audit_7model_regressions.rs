@@ -7,13 +7,20 @@ use rmls::crypto::{CryptoProvider, RustCryptoProvider, sign_with_label};
 #[cfg(feature = "libcrux-pq")]
 use rmls::crypto::LibcruxPqProvider;
 use rmls::extensions::{
-    AppDataUpdateOp, COMP_APP_COMPONENTS, ComponentData, encode_component_list, encode_dictionary,
+    AppDataUpdateOp, COMP_APP_ACK, COMP_APP_COMPONENTS, COMP_CONTENT_MEDIA_TYPES,
+    COMP_LAST_RESORT_KEY_PACKAGE, COMP_SAFE_AAD, ComponentData, ExtensionSite, MessageRange,
+    encode_app_ack, encode_component_list, encode_dictionary, encode_media_type_list,
+    validate_extensions,
 };
-use rmls::group::{Group, GroupConfig, ProcessedMessage, StagedCommit};
+use rmls::group::{
+    ExternalCommitOptions, Group, GroupConfig, ProcessMessageOptions, ProcessedMessage,
+    StagedCommit,
+};
 use rmls::proposals::{Proposal, ReInitProposal};
 use rmls::types::{
-    Capabilities, CipherSuite, Credential, Error, Extension, LeafNodeSource, Lifetime,
-    PreSharedKeyId, ProtocolVersion, Psk, ResumptionPskUsage, SecretBytes,
+    Capabilities, CipherSuite, Credential, Error, Extension, GroupInfo, LeafNodeSource, Lifetime,
+    PreSharedKeyId, ProtocolVersion, Psk, ResumptionPskUsage, SecretBytes, Welcome,
+    is_component_grease, is_rfc9420_grease,
 };
 
 struct DetRng(u64);
@@ -685,4 +692,454 @@ fn audit_7model_p0_rustcrypto() {
 #[test]
 fn audit_7model_p0_libcrux_pq() {
     run_p0_regressions::<LibcruxPqProvider>();
+}
+
+fn run_p1_regressions<P: CryptoProvider>() {
+    let mut rng = DetRng(0xA0D1_7100);
+    let suite = CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519;
+
+    // F-09: Exact 15-value RFC 9420 GREASE (0xFAFA is private use!) and 8-value draft-11 component GREASE
+    {
+        let rfc_count = (0u16..=u16::MAX).filter(|&v| is_rfc9420_grease(v)).count();
+        let comp_count = (0u16..=u16::MAX).filter(|&v| is_component_grease(v)).count();
+        assert_eq!(rfc_count, 15, "RFC 9420 §13.5 defines exactly 15 GREASE values");
+        assert_eq!(comp_count, 8, "draft-11 §7.5 defines exactly 8 component GREASE values");
+        assert!(is_rfc9420_grease(0x0A0A) && is_rfc9420_grease(0xEAEA));
+        assert!(!is_rfc9420_grease(0xFAFA), "0xFAFA is private use, NOT GREASE");
+        assert!(is_component_grease(0x0A0A) && is_component_grease(0x7A7A));
+        assert!(!is_component_grease(0x8A8A) && !is_component_grease(0xFAFA));
+
+        // 0xFAFA extension MUST be accepted in GroupContext
+        validate_extensions(
+            &[Extension {
+                extension_type: 0xFAFA,
+                extension_data: vec![1, 2, 3],
+            }],
+            ExtensionSite::GroupContext,
+        )
+        .expect("0xFAFA private-use extension must be allowed in GroupContext");
+
+        // 0x8A8A component MUST be accepted in GroupContext AppDataDictionary
+        let dict_8a8a = encode_dictionary(&[
+            ComponentData {
+                component_id: COMP_APP_COMPONENTS,
+                data: encode_component_list(&[0x8A8A]).unwrap(),
+            },
+            ComponentData {
+                component_id: 0x8A8A,
+                data: b"private-comp".to_vec(),
+            },
+        ])
+        .unwrap();
+        validate_extensions(
+            &[Extension {
+                extension_type: Extension::APP_DATA_DICTIONARY,
+                extension_data: dict_8a8a,
+            }],
+            ExtensionSite::GroupContext,
+        )
+        .expect("0x8A8A private-use component must be allowed in GroupContext");
+    }
+
+    // F-11: ExternalCommitOptions::identity_matcher matched symmetrically by ProcessMessageOptions::identity_matcher
+    {
+        let (mut a, b, _, sb) = make_pair::<P>(suite, &mut rng, vec![], vec![]);
+        let gi = a.export_group_info(true, true, &mut rng).unwrap();
+        // Bob resyncs with rotated credential "bob-v2" matching "bob" via shared prefix matcher
+        let matcher = |old: &Credential, new: &Credential| match (old, new) {
+            (Credential::Basic(o), Credential::Basic(n)) => {
+                o.starts_with(b"bob") && n.starts_with(b"bob")
+            }
+            _ => old == new,
+        };
+        let (bob_resync, ext_wire) = Group::<P>::join_by_external_commit_with_options(
+            &gi,
+            None,
+            Credential::Basic(b"bob-v2".to_vec()),
+            &sb,
+            full_caps(suite),
+            vec![],
+            vec![Proposal::Remove(b.own_leaf())],
+            vec![],
+            GroupConfig::default(),
+            ExternalCommitOptions {
+                identity_matcher: Some(&matcher),
+                initial_revision: b.revision() + 1,
+                ..Default::default()
+            },
+            &|_| None,
+            &mut rng,
+        )
+        .unwrap();
+        // Default receiver (no matcher) rejects credential mismatch
+        assert_eq!(
+            a.process_message(&ext_wire, Some(2000), &|_| None).err(),
+            Some(Error::ExternalCommitError)
+        );
+        // Symmetric receiver WITH matcher accepts and converges!
+        let ProcessedMessage::StagedCommit(st) = a
+            .process_message_with_options(
+                &ext_wire,
+                Some(2000),
+                ProcessMessageOptions {
+                    identity_matcher: Some(&matcher),
+                    ..Default::default()
+                },
+                &|_| None,
+            )
+            .unwrap()
+        else {
+            panic!("expected commit");
+        };
+        a.merge_staged_commit(*st).unwrap();
+        assert_eq!(
+            a.epoch_authenticator().unwrap(),
+            bob_resync.epoch_authenticator().unwrap()
+        );
+    }
+
+    // F-13: GroupInfo & Welcome decode accept >16 MiB (up to 64 MiB MAX_TREE_WIRE_BYTES) ratchet_tree payload
+    {
+        let big_payload = vec![0xABu8; 17 * 1024 * 1024];
+        let mut w = Writer::new();
+        let welcome = Welcome {
+            cipher_suite: suite,
+            secrets: vec![],
+            encrypted_group_info: big_payload.clone(),
+        };
+        welcome.encode(&mut w).unwrap();
+        let decoded_w = <Welcome as rmls::codec::Decode>::from_bytes(w.as_slice()).unwrap();
+        assert_eq!(decoded_w.encrypted_group_info.len(), 17 * 1024 * 1024);
+
+        let (a, _b, _, _) = make_pair::<P>(suite, &mut rng, vec![], vec![]);
+        let gi = GroupInfo {
+            group_context: a.group_context().clone(),
+            extensions: vec![Extension {
+                extension_type: Extension::RATCHET_TREE,
+                extension_data: big_payload,
+            }],
+            confirmation_tag: vec![0u8; 32],
+            signer: 0,
+            signature: vec![0u8; 64],
+        };
+        let gi_bytes = gi.to_bytes().unwrap();
+        let decoded_gi = <GroupInfo as rmls::codec::Decode>::from_bytes(&gi_bytes).unwrap();
+        assert_eq!(decoded_gi.extensions[0].extension_data.len(), 17 * 1024 * 1024);
+    }
+
+    // F-14 & F-15: Snapshot/StagedCommit::export return SecretBytes (exact-cap, zero realloc), import_verified works,
+    // and tampered inner/outer fields are rejected!
+    {
+        let (mut a, _b, _, _) = make_pair::<P>(suite, &mut rng, vec![], vec![]);
+        let mac_key = [0x99u8; 32];
+        let aad = b"p1-aad";
+        let snap: SecretBytes = a.snapshot_with_aad(&mac_key, aad).unwrap();
+        assert!(!snap.is_empty());
+        // Export a staged commit with >4 KiB metadata (triggers exact-capacity pre-encoding path!)
+        let big_aad = vec![0x41u8; 5000];
+        let st = a
+            .create_commit(vec![], false, big_aad, false, Some(2000), &|_| None, &mut rng)
+            .unwrap();
+        let exported: SecretBytes = st.export(&mac_key, aad).unwrap();
+        let imported = StagedCommit::<P>::import_verified(&exported, &mac_key, aad, 0).unwrap();
+        a.merge_staged_commit(imported).unwrap();
+    }
+
+    // F-16 & F-27: Block-multiple padding hides exact plaintext length
+    {
+        let (mut a, mut b, _, _) = make_pair::<P>(suite, &mut rng, vec![], vec![]);
+        let mac_key = [0x33u8; 32];
+        let snap = a.snapshot(&mac_key).unwrap();
+        a = Group::<P>::restore(&snap, &mac_key, Some(a.group_id()), a.revision(), 64).unwrap();
+        let ct1 = a.create_application_message(b"a", vec![], &mut rng).unwrap();
+        let ct2 = a.create_application_message(b"abcdefghij", vec![], &mut rng).unwrap();
+        // Both short messages fall into the same 64-byte padding block -> identical ciphertext length!
+        assert_eq!(ct1.len(), ct2.len(), "F-27: block-multiple padding must hide exact length");
+        let ProcessedMessage::Application { plaintext: p1, .. } =
+            b.process_message(&ct1, Some(2000), &|_| None).unwrap()
+        else {
+            panic!();
+        };
+        let ProcessedMessage::Application { plaintext: p2, .. } =
+            b.process_message(&ct2, Some(2000), &|_| None).unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(p1, b"a");
+        assert_eq!(p2, b"abcdefghij");
+    }
+
+    // F-17: Producer rejects empty X.509 chain, >32 certs, and >256 capabilities BEFORE signing
+    {
+        let mut s = [0u8; 32];
+        rng.fill_bytes(&mut s);
+        let mut x509_caps = full_caps(suite);
+        x509_caps.credentials.push(Credential::X509_TYPE);
+        assert_eq!(
+            Group::<P>::create_key_package(
+                suite,
+                Credential::X509(vec![]),
+                &s,
+                x509_caps.clone(),
+                default_lt(),
+                vec![],
+                vec![],
+                &mut rng,
+            )
+            .err(),
+            Some(Error::InvalidLeafNode)
+        );
+        let too_many_certs = vec![vec![0x30u8; 4]; 33];
+        assert_eq!(
+            Group::<P>::create_key_package(
+                suite,
+                Credential::X509(too_many_certs),
+                &s,
+                x509_caps,
+                default_lt(),
+                vec![],
+                vec![],
+                &mut rng,
+            )
+            .err(),
+            Some(Error::LimitExceeded)
+        );
+        let mut huge_caps = full_caps(suite);
+        huge_caps.extensions = (0xf000u16..0xf101u16).collect(); // 257 > 256
+        assert_eq!(
+            Group::<P>::create_key_package(
+                suite,
+                Credential::Basic(b"oversized".to_vec()),
+                &s,
+                huge_caps,
+                default_lt(),
+                vec![],
+                vec![],
+                &mut rng,
+            )
+            .err(),
+            Some(Error::LimitExceeded)
+        );
+    }
+
+    // F-18: SafeAAD group (even with empty COMP_SAFE_AAD list) MUST reject leaves lacking COMP_SAFE_AAD!
+    {
+        let safe_aad_gc = vec![Extension {
+            extension_type: Extension::APP_DATA_DICTIONARY,
+            extension_data: encode_dictionary(&[
+                ComponentData {
+                    component_id: COMP_APP_COMPONENTS,
+                    data: encode_component_list(&[COMP_SAFE_AAD]).unwrap(),
+                },
+                ComponentData {
+                    component_id: COMP_SAFE_AAD,
+                    data: encode_component_list(&[]).unwrap(),
+                },
+            ])
+            .unwrap(),
+        }];
+        let mut sa = [0u8; 32];
+        let mut sb = [0u8; 32];
+        rng.fill_bytes(&mut sa);
+        rng.fill_bytes(&mut sb);
+        let mut a = Group::<P>::create(
+            suite,
+            b"safe-aad-f18".to_vec(),
+            Credential::Basic(b"alice".to_vec()),
+            &sa,
+            full_caps(suite),
+            default_lt(),
+            safe_aad_gc.clone(),
+            safe_aad_gc,
+            GroupConfig::default(),
+            &mut rng,
+        )
+        .unwrap();
+        let (no_safe_kp, _) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"bob-no-safeaad".to_vec()),
+            &sb,
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(
+            a.create_commit(
+                vec![Proposal::Add(Box::new(no_safe_kp))],
+                false,
+                vec![0x00],
+                false,
+                Some(2000),
+                &|_| None,
+                &mut rng,
+            )
+            .err(),
+            Some(Error::MissingRequiredComponent(COMP_SAFE_AAD)),
+            "F-18: leaf without COMP_SAFE_AAD must be rejected by SafeAAD group"
+        );
+    }
+
+    // F-19: Greedy fallback admits valid pending Remove(Carol) so inline AppDataUpdate succeeds while skipping expired Add(Dave)
+    {
+        let comp_1000 = vec![Extension {
+            extension_type: Extension::APP_DATA_DICTIONARY,
+            extension_data: encode_dictionary(&[ComponentData {
+                component_id: COMP_APP_COMPONENTS,
+                data: encode_component_list(&[0x1000]).unwrap(),
+            }])
+            .unwrap(),
+        }];
+        let (mut a, _b, _, _) = make_pair::<P>(suite, &mut rng, comp_1000, vec![]);
+        // Add Carol WITHOUT component 0x1000
+        let mut sc = [0u8; 32];
+        let mut sd = [0u8; 32];
+        rng.fill_bytes(&mut sc);
+        rng.fill_bytes(&mut sd);
+        let (c_kp, _) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"carol".to_vec()),
+            &sc,
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        let st_c = a
+            .create_commit(
+                vec![Proposal::Add(Box::new(c_kp))],
+                false,
+                vec![],
+                false,
+                Some(2000),
+                &|_| None,
+                &mut rng,
+            )
+            .unwrap();
+        a.merge_staged_commit(st_c).unwrap();
+        // Queue valid Remove(Carol=2) AND soon-to-expire Add(Dave) (expires at 2500)
+        a.send_proposal(Proposal::Remove(2), vec![], false, &mut rng)
+            .unwrap();
+        let (d_kp, _) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"dave".to_vec()),
+            &sd,
+            full_caps(suite),
+            Lifetime {
+                not_before: 100,
+                not_after: 2500,
+            },
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        a.send_proposal(Proposal::Add(Box::new(d_kp)), vec![], false, &mut rng)
+            .unwrap();
+        // At now=3000 Dave is expired, triggering fallback; inline AppDataUpdate([0x1000]) MUST succeed by keeping Remove(2) and skipping Dave!
+        let req_1000 = Proposal::AppDataUpdate {
+            component_id: COMP_APP_COMPONENTS,
+            op: AppDataUpdateOp::Update(encode_component_list(&[0x1000]).unwrap()),
+        };
+        let st = a
+            .create_commit(
+                vec![req_1000],
+                true,
+                vec![],
+                false,
+                Some(3000),
+                &|_| None,
+                &mut rng,
+            )
+            .expect("F-19: fallback must seed pending Remove(2) and skip expired Add(Dave)");
+        assert_eq!(st.removed_leaves, vec![2]);
+        assert_eq!(st.skipped_proposal_refs.len(), 1);
+    }
+
+    // F-20 & F-35 & F-36: Built-in component site rules, KeyPackage/GroupInfo GREASE, and media_type HTAB/ASCII
+    {
+        // COMP_LAST_RESORT_KEY_PACKAGE (4) forbidden in GroupContext / AppDataUpdate
+        assert!(
+            Proposal::AppDataUpdate {
+                component_id: COMP_LAST_RESORT_KEY_PACKAGE,
+                op: AppDataUpdateOp::Update(vec![]),
+            }
+            .validate_syntax()
+            .is_err()
+        );
+        // COMP_APP_ACK (5) forbidden in GroupContext / AppDataUpdate, allowed in AppEphemeral
+        let ack = encode_app_ack(&[MessageRange {
+            sender: 0,
+            first_generation: 0,
+            last_generation: 1,
+        }])
+        .unwrap();
+        assert!(
+            Proposal::AppDataUpdate {
+                component_id: COMP_APP_ACK,
+                op: AppDataUpdateOp::Update(ack.clone()),
+            }
+            .validate_syntax()
+            .is_err()
+        );
+        Proposal::AppEphemeral {
+            component_id: COMP_APP_ACK,
+            data: ack,
+        }
+        .validate_syntax()
+        .unwrap();
+        // COMP_APP_COMPONENTS (1) forbidden in AppEphemeral
+        assert!(
+            Proposal::AppEphemeral {
+                component_id: COMP_APP_COMPONENTS,
+                data: encode_component_list(&[]).unwrap(),
+            }
+            .validate_syntax()
+            .is_err()
+        );
+        // F-35: GREASE component 0x0A0A allowed in KeyPackage and GroupInfo AppDataDictionary
+        let kp_grease_dict = encode_dictionary(&[ComponentData {
+            component_id: 0x0A0A,
+            data: b"grease".to_vec(),
+        }])
+        .unwrap();
+        for site in [ExtensionSite::KeyPackage, ExtensionSite::GroupInfo] {
+            validate_extensions(
+                &[Extension {
+                    extension_type: Extension::APP_DATA_DICTIONARY,
+                    extension_data: kp_grease_dict.clone(),
+                }],
+                site,
+            )
+            .expect("F-35: GREASE component allowed in KeyPackage & GroupInfo dictionary");
+        }
+        // F-36: content_media_types allows HTAB (0x09) and rejects non-ASCII (0x80)
+        assert!(encode_media_type_list(&[(b"text/plain", &[(b"p", b"a\tb")])]).is_ok());
+        assert!(encode_media_type_list(&[(b"text/plain", &[(b"p", &[0x80u8])])]).is_err());
+        // COMP_CONTENT_MEDIA_TYPES (3) forbidden in AppEphemeral
+        let mt = encode_media_type_list(&[(b"text/plain", &[])]).unwrap();
+        assert!(
+            Proposal::AppEphemeral {
+                component_id: COMP_CONTENT_MEDIA_TYPES,
+                data: mt,
+            }
+            .validate_syntax()
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn audit_7model_p1_rustcrypto() {
+    run_p1_regressions::<RustCryptoProvider>();
+}
+
+#[cfg(feature = "libcrux-pq")]
+#[test]
+fn audit_7model_p1_libcrux_pq() {
+    run_p1_regressions::<LibcruxPqProvider>();
 }

@@ -4,7 +4,7 @@
 use crate::codec::{Decode, Encode, Reader, Writer};
 use crate::crypto::{CryptoProvider, ref_hash};
 use crate::extensions::{
-    AppDataUpdateOp, ExtensionSite, reject_zero_or_grease, validate_component_payload,
+    AppDataUpdateOp, ExtensionSite, reject_zero_or_component_grease, validate_component_payload,
     validate_extensions,
 };
 use crate::types::{
@@ -117,15 +117,15 @@ impl Proposal {
                 validate_extensions(exts, ExtensionSite::GroupContext)
             }
             Self::AppDataUpdate { component_id, op } => {
-                reject_zero_or_grease(*component_id)?;
+                reject_zero_or_component_grease(*component_id)?;
                 if let AppDataUpdateOp::Update(data) = op {
                     validate_component_payload(*component_id, data, ExtensionSite::GroupContext)?;
                 }
                 Ok(())
             }
             Self::AppEphemeral { component_id, data } => {
-                reject_zero_or_grease(*component_id)?;
-                validate_component_payload(*component_id, data, ExtensionSite::GroupContext)
+                reject_zero_or_component_grease(*component_id)?;
+                validate_component_payload(*component_id, data, ExtensionSite::AppEphemeral)
             }
             _ => Ok(()),
         }

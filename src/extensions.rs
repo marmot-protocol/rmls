@@ -8,7 +8,7 @@
 use crate::codec::{Decode, Encode, Reader, Writer};
 use crate::types::{
     Error, Extension, KeyPackage, LeafNode, MAX_CAPABILITIES, MAX_EXTENSIONS, RequiredCapabilities,
-    Result, is_grease,
+    Result, is_component_grease, is_rfc9420_grease,
 };
 
 /// Draft-11 built-in component IDs.
@@ -18,13 +18,14 @@ pub const COMP_CONTENT_MEDIA_TYPES: u16 = 3;
 pub const COMP_LAST_RESORT_KEY_PACKAGE: u16 = 4;
 pub const COMP_APP_ACK: u16 = 5;
 
-/// Where an extension list appears (controls allowed extensions & GREASE rules).
+/// Where an extension or component payload appears (controls allowed extensions/components & GREASE rules).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtensionSite {
     LeafNode,
     GroupContext,
     KeyPackage,
     GroupInfo,
+    AppEphemeral,
 }
 
 /// Entry inside an `AppDataDictionary` (extension 6) or `SafeAAD`.
@@ -90,20 +91,32 @@ pub enum AppDataUpdateOp {
     Remove,
 }
 
-/// Reject `0x0000` and RFC 9420 §13.5 GREASE IDs.
+/// Reject `0x0000` and RFC 9420 §13.5 GREASE IDs (`0x0A0A..=0xEAEA`, 15 values).
 #[inline]
 pub fn reject_zero_or_grease(id: u16) -> Result<()> {
     if id == 0 {
         return Err(Error::ZeroIdNotAllowed);
     }
-    if is_grease(id) {
+    if is_rfc9420_grease(id) {
+        return Err(Error::GreaseNotAllowed(id));
+    }
+    Ok(())
+}
+
+/// Reject `0x0000` and `draft-ietf-mls-extensions-11` §7.5 component GREASE IDs (`0x0A0A..=0x7A7A`, 8 values).
+#[inline]
+pub fn reject_zero_or_component_grease(id: u16) -> Result<()> {
+    if id == 0 {
+        return Err(Error::ZeroIdNotAllowed);
+    }
+    if is_component_grease(id) {
         return Err(Error::GreaseNotAllowed(id));
     }
     Ok(())
 }
 
 /// Decode a component ID list (`component_id<V>`, u16 vector).
-/// Rejects `0x0000`, duplicates, and GREASE unless `allow_grease` is true.
+/// Rejects `0x0000`, duplicates, and draft-11 component GREASE unless `allow_grease` is true.
 pub fn decode_component_list(bytes: &[u8], allow_grease: bool) -> Result<Vec<u16>> {
     let mut r = Reader::new(bytes);
     let ids = r.read_u16_vec(MAX_CAPABILITIES)?;
@@ -112,7 +125,7 @@ pub fn decode_component_list(bytes: &[u8], allow_grease: bool) -> Result<Vec<u16
         if id == 0 {
             return Err(Error::ZeroIdNotAllowed);
         }
-        if !allow_grease && is_grease(id) {
+        if !allow_grease && is_component_grease(id) {
             return Err(Error::GreaseNotAllowed(id));
         }
         if ids[..i].contains(&id) {
@@ -129,6 +142,10 @@ pub fn encode_component_list(ids: &[u16]) -> Result<Vec<u8>> {
     Ok(w.into_bytes())
 }
 
+fn is_grease_allowed_site(site: ExtensionSite) -> bool {
+    matches!(site, ExtensionSite::LeafNode | ExtensionSite::KeyPackage | ExtensionSite::GroupInfo)
+}
+
 /// Decode and validate an `AppDataDictionary` (extension 6):
 /// strictly increasing distinct `component_id`s, plus component 1–5 syntax checks at `site`.
 pub fn decode_dictionary(bytes: &[u8], site: ExtensionSite) -> Result<Vec<ComponentData>> {
@@ -136,19 +153,18 @@ pub fn decode_dictionary(bytes: &[u8], site: ExtensionSite) -> Result<Vec<Compon
     let entries: Vec<ComponentData> = r.read_vec(MAX_EXTENSIONS)?;
     r.finish()?;
 
-    let allow_grease = site == ExtensionSite::LeafNode;
+    let allow_grease = is_grease_allowed_site(site);
     let mut prev: Option<u16> = None;
     for entry in &entries {
         if entry.component_id == 0 {
             return Err(Error::ZeroIdNotAllowed);
         }
-        if !allow_grease && is_grease(entry.component_id) {
+        if !allow_grease && is_component_grease(entry.component_id) {
             return Err(Error::GreaseNotAllowed(entry.component_id));
         }
-        if let Some(p) = prev
-            && entry.component_id <= p {
-                return Err(Error::InvalidExtension);
-            }
+        if prev.is_some_and(|p| entry.component_id <= p) {
+            return Err(Error::InvalidExtension);
+        }
         prev = Some(entry.component_id);
         validate_component_payload(entry.component_id, &entry.data, site)?;
     }
@@ -163,8 +179,7 @@ pub fn decode_dictionary(bytes: &[u8], site: ExtensionSite) -> Result<Vec<Compon
             .transpose()?
             .unwrap_or_default();
         for entry in &entries {
-            if entry.component_id != COMP_APP_COMPONENTS
-                && entry.component_id != COMP_SAFE_AAD
+            if !matches!(entry.component_id, COMP_APP_COMPONENTS | COMP_SAFE_AAD)
                 && !declared.contains(&entry.component_id)
             {
                 return Err(Error::MissingRequiredComponent(entry.component_id));
@@ -182,10 +197,9 @@ pub fn encode_dictionary(entries: &[ComponentData]) -> Result<Vec<u8>> {
         if e.component_id == 0 {
             return Err(Error::ZeroIdNotAllowed);
         }
-        if let Some(p) = prev
-            && e.component_id <= p {
-                return Err(Error::InvalidExtension);
-            }
+        if prev.is_some_and(|p| e.component_id <= p) {
+            return Err(Error::InvalidExtension);
+        }
         prev = Some(e.component_id);
     }
     let mut w = Writer::new();
@@ -193,26 +207,38 @@ pub fn encode_dictionary(entries: &[ComponentData]) -> Result<Vec<u8>> {
     Ok(w.into_bytes())
 }
 
-/// Validate a single component's payload syntax (`1..=5`) at a given site.
+/// Validate a single component's payload syntax & site constraints (`1..=5`) per
+/// `draft-ietf-mls-extensions-11` §§4.7, 4.8, 6.1, 6.2 & IANA MLS Application Components Registry.
 pub fn validate_component_payload(
     component_id: u16,
     data: &[u8],
     site: ExtensionSite,
 ) -> Result<()> {
-    let allow_grease = site == ExtensionSite::LeafNode;
+    let allow_grease = is_grease_allowed_site(site);
     match component_id {
         COMP_APP_COMPONENTS | COMP_SAFE_AAD => {
+            if !matches!(site, ExtensionSite::LeafNode | ExtensionSite::GroupContext) {
+                return Err(Error::InvalidExtension);
+            }
             let _ = decode_component_list(data, allow_grease)?;
             Ok(())
         }
-        COMP_CONTENT_MEDIA_TYPES => validate_media_type_list(data),
+        COMP_CONTENT_MEDIA_TYPES => {
+            if !matches!(site, ExtensionSite::LeafNode | ExtensionSite::GroupContext) {
+                return Err(Error::InvalidExtension);
+            }
+            validate_media_type_list(data)
+        }
         COMP_LAST_RESORT_KEY_PACKAGE => {
-            if site == ExtensionSite::KeyPackage && !data.is_empty() {
+            if site != ExtensionSite::KeyPackage || !data.is_empty() {
                 return Err(Error::InvalidExtension);
             }
             Ok(())
         }
         COMP_APP_ACK => {
+            if site != ExtensionSite::AppEphemeral {
+                return Err(Error::InvalidExtension);
+            }
             let _ = decode_app_ack(data)?;
             Ok(())
         }
@@ -240,25 +266,12 @@ pub fn encode_app_ack(ranges: &[MessageRange]) -> Result<Vec<u8>> {
     Ok(w.into_bytes())
 }
 
-/// Validate RFC 9110 / RFC 6838 HTTP token character for media types & parameter names.
 fn is_http_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
             b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
+                | b'`' | b'|' | b'~'
         )
 }
 
@@ -308,7 +321,12 @@ pub fn validate_media_type_list(bytes: &[u8]) -> Result<()> {
                 return Err(Error::InvalidMediaType);
             }
             let pval = params_sub.read_opaque_slice()?;
-            if pval.is_empty() || pval.iter().any(|&b| b < 0x20 || b == 0x7f) {
+            // Draft-11 §6.2.2 / RFC 9110: parameter values allow HTAB (0x09), SP (0x20), VCHAR (0x21..=0x7e).
+            if pval.is_empty()
+                || !pval
+                    .iter()
+                    .all(|&b| b == 0x09 || b == 0x20 || (0x21..=0x7e).contains(&b))
+            {
                 return Err(Error::InvalidMediaType);
             }
         }
@@ -351,15 +369,12 @@ pub fn validate_extensions(exts: &[Extension], site: ExtensionSite) -> Result<()
     if exts.len() > MAX_EXTENSIONS {
         return Err(Error::LimitExceeded);
     }
-    let allow_grease = matches!(
-        site,
-        ExtensionSite::LeafNode | ExtensionSite::KeyPackage | ExtensionSite::GroupInfo
-    );
+    let allow_grease = is_grease_allowed_site(site);
     for (i, ext) in exts.iter().enumerate() {
         if ext.extension_type == 0 {
             return Err(Error::ZeroIdNotAllowed);
         }
-        if !allow_grease && is_grease(ext.extension_type) {
+        if !allow_grease && is_rfc9420_grease(ext.extension_type) {
             return Err(Error::GreaseNotAllowed(ext.extension_type));
         }
         if exts[..i]
@@ -464,7 +479,7 @@ pub fn empty_aad(gc_exts: &[Extension]) -> Result<Vec<u8>> {
 pub fn encode_safe_aad(items: &[ComponentData]) -> Result<Vec<u8>> {
     let mut prev: Option<u16> = None;
     for item in items {
-        reject_zero_or_grease(item.component_id)?;
+        reject_zero_or_component_grease(item.component_id)?;
         if let Some(p) = prev
             && item.component_id <= p {
                 return Err(Error::InvalidSafeAad);
@@ -483,7 +498,7 @@ pub fn decode_safe_aad(bytes: &[u8]) -> Result<Vec<ComponentData>> {
     r.finish().map_err(|_| Error::InvalidSafeAad)?;
     let mut prev: Option<u16> = None;
     for item in &items {
-        reject_zero_or_grease(item.component_id).map_err(|_| Error::InvalidSafeAad)?;
+        reject_zero_or_component_grease(item.component_id).map_err(|_| Error::InvalidSafeAad)?;
         if let Some(p) = prev
             && item.component_id <= p {
                 return Err(Error::InvalidSafeAad);
@@ -517,7 +532,7 @@ pub fn check_leaf_capabilities(suite: crate::types::CipherSuite, leaf: &LeafNode
     }
     for ext in &leaf.extensions {
         if ext.extension_type > 5
-            && !is_grease(ext.extension_type)
+            && !is_rfc9420_grease(ext.extension_type)
             && !leaf.capabilities.extensions.contains(&ext.extension_type)
         {
             return Err(Error::UnsupportedExtension(ext.extension_type));
@@ -567,16 +582,15 @@ pub fn check_leaf_supports_context(gc_exts: &[Extension], leaf: &LeafNode) -> Re
         .map(|e| decode_component_list(&e.data, false))
         .transpose()?
         .unwrap_or_default();
-    let req_safe_aad = gc_dict
-        .iter()
-        .find(|e| e.component_id == COMP_SAFE_AAD)
+    let gc_safe_aad_entry = gc_dict.iter().find(|e| e.component_id == COMP_SAFE_AAD);
+    let gc_has_safe_aad = gc_safe_aad_entry.is_some();
+    let req_safe_aad = gc_safe_aad_entry
         .map(|e| decode_component_list(&e.data, false))
         .transpose()?
         .unwrap_or_default();
 
-    let needs_any = req_comps
-        .iter()
-        .any(|&id| id != COMP_APP_COMPONENTS && id != COMP_SAFE_AAD)
+    let needs_any = gc_has_safe_aad
+        || req_comps.iter().any(|&id| id != COMP_APP_COMPONENTS)
         || req_safe_aad
             .iter()
             .any(|&id| id != COMP_APP_COMPONENTS && id != COMP_SAFE_AAD);
@@ -587,11 +601,15 @@ pub fn check_leaf_supports_context(gc_exts: &[Extension], leaf: &LeafNode) -> Re
 
     let leaf_dict_bytes = find_extension(&leaf.extensions, Extension::APP_DATA_DICTIONARY)
         .ok_or(Error::MissingRequiredComponent(
-            req_comps
-                .first()
-                .copied()
-                .or_else(|| req_safe_aad.first().copied())
-                .unwrap_or(COMP_APP_COMPONENTS),
+            if gc_has_safe_aad {
+                COMP_SAFE_AAD
+            } else {
+                req_comps
+                    .first()
+                    .copied()
+                    .or_else(|| req_safe_aad.first().copied())
+                    .unwrap_or(COMP_APP_COMPONENTS)
+            },
         ))?;
     let leaf_dict = decode_dictionary(leaf_dict_bytes, ExtensionSite::LeafNode)?;
     let leaf_comps = leaf_dict
@@ -600,20 +618,22 @@ pub fn check_leaf_supports_context(gc_exts: &[Extension], leaf: &LeafNode) -> Re
         .map(|e| decode_component_list(&e.data, true))
         .transpose()?
         .unwrap_or_default();
-    let leaf_safe_aad = leaf_dict
-        .iter()
-        .find(|e| e.component_id == COMP_SAFE_AAD)
+    let leaf_safe_aad_entry = leaf_dict.iter().find(|e| e.component_id == COMP_SAFE_AAD);
+    if gc_has_safe_aad && leaf_safe_aad_entry.is_none() {
+        return Err(Error::MissingRequiredComponent(COMP_SAFE_AAD));
+    }
+    let leaf_safe_aad = leaf_safe_aad_entry
         .map(|e| decode_component_list(&e.data, true))
         .transpose()?
         .unwrap_or_default();
 
     for &id in &req_comps {
-        if id != COMP_APP_COMPONENTS && id != COMP_SAFE_AAD && !leaf_comps.contains(&id) {
+        if id != COMP_APP_COMPONENTS && !leaf_comps.contains(&id) {
             return Err(Error::MissingRequiredComponent(id));
         }
     }
     for &id in &req_safe_aad {
-        if id != COMP_APP_COMPONENTS && id != COMP_SAFE_AAD && !leaf_safe_aad.contains(&id) {
+        if !matches!(id, COMP_APP_COMPONENTS | COMP_SAFE_AAD) && !leaf_safe_aad.contains(&id) {
             return Err(Error::MissingRequiredComponent(id));
         }
     }
@@ -663,7 +683,7 @@ pub fn apply_app_data_updates_with_processor(
     // Group updates by component_id while preserving order within each ID
     let mut seen_ids: Vec<u16> = Vec::new();
     for &(cid, _) in updates {
-        reject_zero_or_grease(cid)?;
+        reject_zero_or_component_grease(cid)?;
         if !seen_ids.contains(&cid) {
             seen_ids.push(cid);
         }

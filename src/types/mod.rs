@@ -168,6 +168,23 @@ impl Drop for SecretBytes {
     }
 }
 
+impl zeroize::ZeroizeOnDrop for SecretBytes {}
+
+impl AsRef<[u8]> for SecretBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.inner
+    }
+}
+
+impl core::ops::Deref for SecretBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.inner
+    }
+}
+
 impl fmt::Debug for SecretBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SecretBytes([REDACTED; {}])", self.inner.len())
@@ -228,18 +245,35 @@ impl<const N: usize> Drop for SecretArray<N> {
     }
 }
 
+impl<const N: usize> zeroize::ZeroizeOnDrop for SecretArray<N> {}
+
 impl<const N: usize> fmt::Debug for SecretArray<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SecretArray([REDACTED; {N}])")
     }
 }
 
-/// RFC 9420 §13.5 GREASE values: `0x0A0A, 0x1A1A, ..., 0xFAFA`.
+/// RFC 9420 §13.5 GREASE values: 15 values `0x0A0A, 0x1A1A, ..., 0xEAEA` (`0xFAFA` is private use).
 #[inline]
-pub const fn is_grease(v: u16) -> bool {
+pub const fn is_rfc9420_grease(v: u16) -> bool {
     let hi = (v >> 8) as u8;
     let lo = (v & 0xff) as u8;
-    hi == lo && (lo & 0x0f) == 0x0a
+    hi == lo && (lo & 0x0f) == 0x0a && v <= 0xeaea
+}
+
+/// `draft-ietf-mls-extensions-11` §§5.2, 7.5 component GREASE values: 8 values
+/// `0x0A0A, 0x1A1A, ..., 0x7A7A` (`0x8000..=0xFFFF` are private use).
+#[inline]
+pub const fn is_component_grease(v: u16) -> bool {
+    let hi = (v >> 8) as u8;
+    let lo = (v & 0xff) as u8;
+    hi == lo && (lo & 0x0f) == 0x0a && v <= 0x7a7a
+}
+
+/// Alias for `is_rfc9420_grease` (RFC 9420 §13.5 15-value GREASE set).
+#[inline]
+pub const fn is_grease(v: u16) -> bool {
+    is_rfc9420_grease(v)
 }
 
 /// Exact 4 Marmot cipher suites (RFC 9420 + draft-ietf-mls-pq-ciphersuites-08).
@@ -580,12 +614,20 @@ impl Encode for Credential {
         w.write_u16(self.credential_type());
         match self {
             Self::Basic(id) => w.write_opaque(id),
-            Self::X509(certs) => w.write_sub(|sub| {
-                for cert in certs {
-                    sub.write_opaque(cert)?;
+            Self::X509(certs) => {
+                if certs.is_empty() {
+                    return Err(Error::InvalidLeafNode);
                 }
-                Ok(())
-            }),
+                if certs.len() > MAX_CERT_CHAIN {
+                    return Err(Error::LimitExceeded);
+                }
+                w.write_sub(|sub| {
+                    for cert in certs {
+                        sub.write_opaque(cert)?;
+                    }
+                    Ok(())
+                })
+            }
             Self::PrivateUse { credential_type, data } => {
                 if *credential_type < 0xf000 || data.is_empty() {
                     return Err(Error::UnsupportedCredentialType(*credential_type));
@@ -678,6 +720,14 @@ impl Capabilities {
 
 impl Encode for Capabilities {
     fn encode(&self, w: &mut Writer) -> Result<()> {
+        if self.versions.len() > MAX_CAPABILITIES
+            || self.cipher_suites.len() > MAX_CAPABILITIES
+            || self.extensions.len() > MAX_CAPABILITIES
+            || self.proposals.len() > MAX_CAPABILITIES
+            || self.credentials.len() > MAX_CAPABILITIES
+        {
+            return Err(Error::LimitExceeded);
+        }
         w.write_u16_vec(&self.versions)?;
         w.write_u16_vec(&self.cipher_suites)?;
         w.write_u16_vec(&self.extensions)?;

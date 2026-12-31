@@ -12,11 +12,11 @@ pub use protect::{
     unprotect_private_message_peek_with_sig_key, unprotect_public_message,
 };
 
-use crate::codec::{Decode, Encode, Reader, Writer};
+use crate::codec::{Decode, Encode, Reader, SecretWriter, Writer, opaque_wire_len};
 use crate::proposals::{Commit, Proposal};
 use crate::types::{
     CipherSuite, ContentType, Error, GroupContext, GroupInfo, KeyPackage, ProtocolVersion, Result,
-    Sender, Welcome, WireFormat, WireHeader,
+    SecretBytes, Sender, Welcome, WireFormat, WireHeader,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +108,58 @@ impl FramedContent {
             Sender::External(_) | Sender::NewMemberProposal => {}
         }
         Ok(w.into_bytes())
+    }
+
+    /// Encode `FramedContentTBS` into a zeroizing `SecretBytes` buffer using pre-encoded
+    /// `group_context_bytes` (prevents unzeroized application plaintext copies in `tbs`, F-16).
+    pub fn encode_tbs_secret_with_gc_bytes(
+        &self,
+        wire_format: WireFormat,
+        group_context_bytes: Option<&[u8]>,
+    ) -> Result<SecretBytes> {
+        let body_est = match &self.body {
+            FramedContentBody::Application(data) => opaque_wire_len(data.len()),
+            _ => 256,
+        };
+        let cap = 2
+            + 2
+            + opaque_wire_len(self.group_id.len())
+            + 8
+            + 5
+            + opaque_wire_len(self.authenticated_data.len())
+            + 1
+            + body_est
+            + group_context_bytes.map_or(0, <[u8]>::len);
+        let mut sw = SecretWriter::with_capacity(cap);
+        {
+            let w = sw.writer();
+            ProtocolVersion::Mls10.encode(w)?;
+            wire_format.encode(w)?;
+            self.encode(w)?;
+            match self.sender {
+                Sender::Member(_) | Sender::NewMemberCommit => {
+                    let gc = group_context_bytes.ok_or(Error::InvalidSender)?;
+                    w.write_bytes(gc);
+                }
+                Sender::External(_) | Sender::NewMemberProposal => {}
+            }
+        }
+        Ok(sw.into_secret_bytes())
+    }
+
+    /// Encode `FramedContentTBS` into a zeroizing `SecretBytes` buffer.
+    pub fn encode_tbs_secret(
+        &self,
+        wire_format: WireFormat,
+        group_context: Option<&GroupContext>,
+    ) -> Result<SecretBytes> {
+        let gc_bytes = match self.sender {
+            Sender::Member(_) | Sender::NewMemberCommit => {
+                Some(group_context.ok_or(Error::InvalidSender)?.to_bytes()?)
+            }
+            Sender::External(_) | Sender::NewMemberProposal => None,
+        };
+        self.encode_tbs_secret_with_gc_bytes(wire_format, gc_bytes.as_deref())
     }
 }
 
@@ -268,11 +320,33 @@ impl Decode for PrivateMessage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SenderData {
     pub leaf_index: u32,
     pub generation: u32,
     pub reuse_guard: [u8; 4],
+}
+
+impl core::fmt::Debug for SenderData {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SenderData")
+            .field("leaf_index", &self.leaf_index)
+            .field("generation", &self.generation)
+            .field("reuse_guard", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl SenderData {
+    /// Encode `SenderData` directly into a 12-byte stack `SecretArray<12>` (zero heap allocation, F-33).
+    pub fn to_secret_array(&self) -> crate::types::SecretArray<12> {
+        let mut out = crate::types::SecretArray::<12>::zeroed();
+        let b = out.as_mut_array();
+        b[0..4].copy_from_slice(&self.leaf_index.to_be_bytes());
+        b[4..8].copy_from_slice(&self.generation.to_be_bytes());
+        b[8..12].copy_from_slice(&self.reuse_guard);
+        out
+    }
 }
 
 impl Encode for SenderData {

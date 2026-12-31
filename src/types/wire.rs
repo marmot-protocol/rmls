@@ -118,10 +118,17 @@ impl Encode for ParentNode {
 
 impl Decode for ParentNode {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let encryption_key = r.read_opaque()?;
+        let parent_hash = r.read_opaque()?;
+        let unmerged_leaves = r.read_u32_vec(MAX_UNMERGED_LEAVES)?;
+        // RFC 9420 §7.1: unmerged_leaves MUST be strictly increasing.
+        if unmerged_leaves.windows(2).any(|w| w[1] <= w[0]) {
+            return Err(Error::InvalidUnmergedLeaves);
+        }
         Ok(Self {
-            encryption_key: r.read_opaque()?,
-            parent_hash: r.read_opaque()?,
-            unmerged_leaves: r.read_u32_vec(MAX_UNMERGED_LEAVES)?,
+            encryption_key,
+            parent_hash,
+            unmerged_leaves,
         })
     }
 }
@@ -272,9 +279,29 @@ impl Encode for GroupInfo {
 
 impl Decode for GroupInfo {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let group_context = GroupContext::decode(r)?;
+        // Permit up to MAX_TREE_WIRE_BYTES (64 MiB) so a 4,096-leaf PQ ratchet_tree extension
+        // fits cleanly inside an in-band GroupInfo / Welcome (F-13).
+        let mut ext_sub = r.read_sub_reader_bounded(crate::tree::MAX_TREE_WIRE_BYTES)?;
+        let mut extensions = Vec::new();
+        while !ext_sub.is_empty() {
+            if extensions.len() >= MAX_EXTENSIONS {
+                return Err(Error::LimitExceeded);
+            }
+            let extension_type = ext_sub.read_u16()?;
+            let extension_data = if extension_type == Extension::RATCHET_TREE {
+                ext_sub.read_opaque_bounded(crate::tree::MAX_TREE_WIRE_BYTES)?
+            } else {
+                ext_sub.read_opaque()?
+            };
+            extensions.push(Extension {
+                extension_type,
+                extension_data,
+            });
+        }
         Ok(Self {
-            group_context: GroupContext::decode(r)?,
-            extensions: r.read_vec(MAX_EXTENSIONS)?,
+            group_context,
+            extensions,
             confirmation_tag: r.read_opaque()?,
             signer: r.read_u32()?,
             signature: r.read_opaque()?,
@@ -429,6 +456,18 @@ pub struct GroupSecrets {
     pub psks: Vec<PreSharedKeyId>,
 }
 
+impl GroupSecrets {
+    /// Encode `GroupSecrets` into a zeroizing `SecretBytes` buffer (F-33).
+    pub fn to_secret_bytes(&self) -> Result<SecretBytes> {
+        let mut sw = crate::codec::SecretWriter::with_capacity(
+            16 + self.joiner_secret.len()
+                + self.path_secret.as_ref().map_or(0, SecretBytes::len),
+        );
+        self.encode(sw.writer())?;
+        Ok(sw.into_secret_bytes())
+    }
+}
+
 impl Encode for GroupSecrets {
     fn encode(&self, w: &mut Writer) -> Result<()> {
         w.write_opaque(self.joiner_secret.as_slice())?;
@@ -489,10 +528,21 @@ impl Encode for Welcome {
 
 impl Decode for Welcome {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let cipher_suite = CipherSuite::decode(r)?;
+        // Permit up to MAX_TREE_WIRE_BYTES (64 MiB) for large PQ batch Welcomes & in-band trees (F-13).
+        let mut sec_sub = r.read_sub_reader_bounded(crate::tree::MAX_TREE_WIRE_BYTES)?;
+        let mut secrets = Vec::new();
+        while !sec_sub.is_empty() {
+            if secrets.len() >= MAX_TREE_NODES {
+                return Err(Error::LimitExceeded);
+            }
+            secrets.push(EncryptedGroupSecrets::decode(&mut sec_sub)?);
+        }
+        let encrypted_group_info = r.read_opaque_bounded(crate::tree::MAX_TREE_WIRE_BYTES)?;
         Ok(Self {
-            cipher_suite: CipherSuite::decode(r)?,
-            secrets: r.read_vec(MAX_TREE_NODES)?,
-            encrypted_group_info: r.read_opaque()?,
+            cipher_suite,
+            secrets,
+            encrypted_group_info,
         })
     }
 }

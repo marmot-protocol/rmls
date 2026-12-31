@@ -227,22 +227,31 @@ pub(crate) fn decode_active_epoch_secrets_for_kani(
     secrets::decode_active_epoch_secrets(suite, bytes)
 }
 
-/// Encode `SnapshotData` into Snapshot v2 bytes with empty external AAD.
+/// Encode `SnapshotData` into Snapshot v2 `SecretBytes` with empty external AAD.
+///
+/// # Security
+/// `storage_mac_key` provides **authenticity and anti-rollback integrity ONLY — NOT encryption
+/// at rest**. Encrypt the returned `SecretBytes` with at-rest AEAD before persisting.
 pub fn encode_snapshot<P: CryptoProvider>(
     data: &SnapshotData,
     storage_mac_key: &[u8; 32],
-) -> Result<Vec<u8>> {
+) -> Result<SecretBytes> {
     encode_snapshot_view_with_aad::<P>(&data.as_view(), storage_mac_key, &[])
 }
 
 /// Single-pass zero-reallocation Snapshot v2 encoder with external `aad` MAC binding.
 /// Pre-encodes ONLY public non-secret sections, computes the exact total byte length, and writes
 /// every secret-bearing field directly into ONE exact-pre-sized `SecretWriter`.
+///
+/// # Security
+/// `storage_mac_key` + `aad` provides **authenticity and anti-rollback integrity ONLY — NOT
+/// confidentiality/encryption at rest**. The returned `SecretBytes` contain plaintext secret keys;
+/// hosts MUST encrypt snapshots with at-rest AEAD before writing to untrusted storage.
 pub fn encode_snapshot_view_with_aad<P: CryptoProvider>(
     view: &SnapshotView<'_>,
     storage_mac_key: &[u8; 32],
     aad: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<SecretBytes> {
     if view.limits.max_skipped_keys > MAX_SKIPPED_KEYS_LIMIT
         || view.max_past_epochs > MAX_PAST_EPOCHS_LIMIT
         || view.limits.max_forward_app > MAX_FORWARD_GAP_LIMIT
@@ -487,7 +496,7 @@ pub fn encode_snapshot_view_with_aad<P: CryptoProvider>(
     sw.writer().write_bytes(&mac);
     debug_assert_eq!(sw.len(), final_len);
     debug_assert_eq!(sw.capacity(), final_len);
-    Ok(sw.as_slice().to_vec())
+    Ok(sw.into_secret_bytes())
 }
 
 /// Decode a trusted HMAC-authenticated Snapshot v2 (empty external AAD).

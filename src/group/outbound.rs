@@ -485,8 +485,8 @@ impl<P: CryptoProvider> Group<P> {
             }
             .to_bytes()?;
             // Reject oversized Welcomes upfront so the committer never merges an epoch joiners
-            // cannot decode under DEFAULT_MAX_OPAQUE (16 MiB per wire vector).
-            if wb.len() > crate::codec::DEFAULT_MAX_OPAQUE {
+            // cannot decode under MAX_TREE_WIRE_BYTES (64 MiB, supports 4,096-leaf PQ trees).
+            if wb.len() > crate::tree::MAX_TREE_WIRE_BYTES {
                 return Err(Error::LimitExceeded);
             }
             let gib = MlsMessage {
@@ -660,6 +660,13 @@ impl<P: CryptoProvider> Group<P> {
         let min_rev = self.revision.checked_add(1).ok_or(Error::RevisionOverflow)?;
         let Some(mut next) = staged.next_group else {
             let nh = self.suite.hash_len();
+            // Validate-first, mutate-last: construct zeroed SecretTree BEFORE mutating live fields!
+            let zero_st = crate::secret_tree::SecretTree::new(
+                self.suite,
+                SecretBytes::zeroed(nh),
+                self.tree.n_leaves(),
+                self.config.ratchet_limits,
+            )?;
             self.evicted = true;
             self.revision = min_rev;
             self.queue.reset_for_new_epoch();
@@ -667,12 +674,7 @@ impl<P: CryptoProvider> Group<P> {
             self.past_epochs.clear();
             self.sig_seed = crate::types::SecretArray::zeroed();
             self.cached_sig_key = Arc::new(OnceLock::new());
-            self.secret_tree = crate::secret_tree::SecretTree::new(
-                self.suite,
-                SecretBytes::zeroed(nh),
-                self.tree.n_leaves(),
-                self.config.ratchet_limits,
-            )?;
+            self.secret_tree = zero_st;
             self.epoch_secrets = crate::key_schedule::ActiveEpochSecrets {
                 sender_data_secret: SecretBytes::zeroed(nh),
                 exporter_secret: SecretBytes::zeroed(nh),
@@ -686,6 +688,22 @@ impl<P: CryptoProvider> Group<P> {
             self.unknown_optional_tlvs.clear();
             return Ok(());
         };
+        // Cross-field & next-epoch safety invariant checks before mutating `*self` (F-15)
+        let next_epoch = self
+            .group_context
+            .epoch
+            .checked_add(1)
+            .ok_or(Error::RevisionOverflow)?;
+        if next.suite != self.suite
+            || next.group_context.epoch != next_epoch
+            || next.group_context.group_id != self.group_context.group_id
+            || next.own_leaf != self.own_leaf
+            || next.evicted
+            || !next.past_epochs.is_empty()
+            || next.suspended != staged.reinit.is_some()
+        {
+            return Err(Error::StaleStagedCommit);
+        }
         // Preserve live host GroupConfig so intervening policy changes (e.g. toggling
         // `allow_new_member_proposals`) are NEVER clobbered by a previously staged commit!
         next.config = self.config;

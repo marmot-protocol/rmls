@@ -447,6 +447,13 @@ impl SecretWriter {
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
+
+    /// Consume this `SecretWriter` into a `SecretBytes` without copying or leaving unzeroized heap data.
+    #[inline]
+    pub fn into_secret_bytes(mut self) -> crate::types::SecretBytes {
+        let buf = core::mem::take(&mut self.inner.buf);
+        crate::types::SecretBytes::new(buf)
+    }
 }
 
 impl Drop for SecretWriter {

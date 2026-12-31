@@ -25,7 +25,17 @@ use crate::proposals::{
 use crate::tree_math;
 use crate::types::{ContentType, Error, PreSharedKeyId, Result, SecretBytes, Sender};
 
-use super::{Group, ProcessedMessage, StagedCommit};
+use super::{CredentialMatcher, Group, ProcessedMessage, StagedCommit};
+
+/// Optional receiver-side hooks for `Group::process_message_with_options`.
+#[derive(Default)]
+pub struct ProcessMessageOptions<'a> {
+    /// Optional draft-11 §§4.7–4.8 `AppComponentProcessor` callback for `AppDataUpdate`.
+    pub app_processor: Option<&'a AppComponentProcessor<'a>>,
+    /// Optional identity-equivalence predicate matching `ExternalCommitOptions::identity_matcher`
+    /// when validating an External Commit's inline `Remove` target against the joiner's credential.
+    pub identity_matcher: Option<&'a CredentialMatcher<'a>>,
+}
 
 impl<P: CryptoProvider> Group<P> {
     /// Process an incoming wire `MLSMessage` (`PublicMessage` or `PrivateMessage`).
@@ -38,7 +48,12 @@ impl<P: CryptoProvider> Group<P> {
         now_secs: Option<u64>,
         psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
     ) -> Result<ProcessedMessage<P>> {
-        self.process_message_with_processor(wire_bytes, now_secs, None, psk_lookup)
+        self.process_message_with_options(
+            wire_bytes,
+            now_secs,
+            ProcessMessageOptions::default(),
+            psk_lookup,
+        )
     }
 
     /// Process an incoming wire `MLSMessage` with an optional draft-11 §§4.7–4.8
@@ -50,13 +65,33 @@ impl<P: CryptoProvider> Group<P> {
         processor: Option<&AppComponentProcessor<'_>>,
         psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
     ) -> Result<ProcessedMessage<P>> {
+        self.process_message_with_options(
+            wire_bytes,
+            now_secs,
+            ProcessMessageOptions {
+                app_processor: processor,
+                identity_matcher: None,
+            },
+            psk_lookup,
+        )
+    }
+
+    /// Process an incoming wire `MLSMessage` with optional `AppComponentProcessor` and
+    /// `ExternalCommit` resync `identity_matcher` (symmetric with `ExternalCommitOptions`).
+    pub fn process_message_with_options(
+        &mut self,
+        wire_bytes: &[u8],
+        now_secs: Option<u64>,
+        opts: ProcessMessageOptions<'_>,
+        psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
+    ) -> Result<ProcessedMessage<P>> {
         let msg = MlsMessage::from_bytes(wire_bytes)?;
         match msg.body {
             MlsMessageBody::PublicMessage(pm) => {
-                self.process_public_message(*pm, now_secs, processor, psk_lookup)
+                self.process_public_message(*pm, now_secs, opts, psk_lookup)
             }
             MlsMessageBody::PrivateMessage(pm) => {
-                self.process_private_message(*pm, now_secs, processor, psk_lookup)
+                self.process_private_message(*pm, now_secs, opts, psk_lookup)
             }
             _ => Err(Error::InvalidProposal),
         }
@@ -66,7 +101,7 @@ impl<P: CryptoProvider> Group<P> {
         &mut self,
         pm: PublicMessage,
         now_secs: Option<u64>,
-        processor: Option<&AppComponentProcessor<'_>>,
+        opts: ProcessMessageOptions<'_>,
         psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
     ) -> Result<ProcessedMessage<P>> {
         self.check_active()?;
@@ -131,14 +166,14 @@ impl<P: CryptoProvider> Group<P> {
             self.epoch_secrets.membership_key.as_slice(),
             &sender_pk,
         )?;
-        self.process_authenticated_content(auth, now_secs, processor, psk_lookup)
+        self.process_authenticated_content(auth, now_secs, opts, psk_lookup)
     }
 
     fn process_private_message(
         &mut self,
         pm: PrivateMessage,
         now_secs: Option<u64>,
-        processor: Option<&AppComponentProcessor<'_>>,
+        opts: ProcessMessageOptions<'_>,
         psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
     ) -> Result<ProcessedMessage<P>> {
         if self.evicted {
@@ -192,6 +227,8 @@ impl<P: CryptoProvider> Group<P> {
         if pm.epoch != self.group_context.epoch {
             return Err(Error::InvalidEpoch);
         }
+        // Validate negotiated SafeAAD BEFORE AEAD decryption (F-32).
+        validate_message_aad(&self.group_context.extensions, &pm.authenticated_data)?;
 
         // Validate-first: peek & decrypt & check NonzeroPadding & verify signature BEFORE ratchet commit!
         let unprot = unprotect_private_message_peek_fast::<P>(
@@ -205,10 +242,6 @@ impl<P: CryptoProvider> Group<P> {
             &self.secret_tree,
             self.epoch_secrets.sender_data_secret.as_slice(),
             Some(self.own_leaf),
-        )?;
-        validate_message_aad(
-            &self.group_context.extensions,
-            &unprot.auth_content.content.authenticated_data,
         )?;
 
         match unprot.auth_content.content.body {
@@ -263,7 +296,7 @@ impl<P: CryptoProvider> Group<P> {
                     &unprot.auth_content,
                     commit,
                     now_secs,
-                    processor,
+                    opts,
                     psk_lookup,
                 )?;
                 if let Some(ref mut ng) = staged.next_group {
@@ -281,7 +314,7 @@ impl<P: CryptoProvider> Group<P> {
         &mut self,
         auth: AuthenticatedContent,
         now_secs: Option<u64>,
-        processor: Option<&AppComponentProcessor<'_>>,
+        opts: ProcessMessageOptions<'_>,
         psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
     ) -> Result<ProcessedMessage<P>> {
         match auth.content.body {
@@ -313,7 +346,7 @@ impl<P: CryptoProvider> Group<P> {
             }
             FramedContentBody::Commit(ref commit) => {
                 let staged =
-                    self.stage_incoming_commit(&auth, commit, now_secs, processor, psk_lookup)?;
+                    self.stage_incoming_commit(&auth, commit, now_secs, opts, psk_lookup)?;
                 Ok(ProcessedMessage::StagedCommit(Box::new(staged)))
             }
         }
@@ -324,14 +357,15 @@ impl<P: CryptoProvider> Group<P> {
         auth: &AuthenticatedContent,
         commit: &Commit,
         now_secs: Option<u64>,
-        processor: Option<&AppComponentProcessor<'_>>,
+        opts: ProcessMessageOptions<'_>,
         psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
     ) -> Result<StagedCommit<P>> {
         let sender = auth.content.sender;
         let is_external = matches!(sender, Sender::NewMemberCommit);
 
         // RFC 9420 §12.4.3.2: an External Commit's inline Remove MUST target the joiner's own credential
-        // AND the joiner's new encryption key MUST differ from the removed leaf's encryption key!
+        // (using `opts.identity_matcher` if supplied, else exact equality) AND the joiner's new
+        // encryption key MUST differ from the removed leaf's encryption key!
         if is_external {
             let up = commit.path.as_ref().ok_or(Error::MissingUpdatePath)?;
             for item in &commit.proposals {
@@ -339,7 +373,11 @@ impl<P: CryptoProvider> Group<P> {
                     && let Proposal::Remove(target) = p.as_ref()
                 {
                     let target_leaf = self.tree.leaf(*target).ok_or(Error::ExternalCommitError)?;
-                    if target_leaf.credential != up.leaf_node.credential {
+                    let matched = match opts.identity_matcher {
+                        Some(m) => m(&target_leaf.credential, &up.leaf_node.credential),
+                        None => target_leaf.credential == up.leaf_node.credential,
+                    };
+                    if !matched {
                         return Err(Error::ExternalCommitError);
                     }
                     if ct_eq(&target_leaf.encryption_key, &up.leaf_node.encryption_key) {
@@ -358,7 +396,7 @@ impl<P: CryptoProvider> Group<P> {
             Some(self.own_leaf),
             &commit.proposals,
             now_secs,
-            processor,
+            opts.app_processor,
         )?;
 
         if applied.path_required && commit.path.is_none() {

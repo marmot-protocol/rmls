@@ -5,7 +5,8 @@ use zeroize::Zeroize as _;
 
 use crate::codec::{Decode, Encode, Reader, SecretWriter, Writer};
 use crate::crypto::{
-    CryptoProvider, ExpandedSigKey, sign_with_label, sign_with_label_cached, verify_with_label,
+    CryptoProvider, ExpandedSigKey, ct_eq, sign_with_label, sign_with_label_cached,
+    verify_with_label,
 };
 use crate::key_schedule::{compute_membership_tag, verify_membership_tag};
 use crate::secret_tree::{
@@ -57,8 +58,9 @@ pub fn sign_framed_content<P: CryptoProvider>(
     sig_seed: &[u8; 32],
     rng: &mut impl CryptoRng,
 ) -> Result<AuthenticatedContent> {
-    let tbs = content.encode_tbs(wire_format, group_context)?;
-    let signature = sign_with_label::<P>(suite, sig_seed, b"FramedContentTBS", &tbs, rng)?;
+    let tbs = content.encode_tbs_secret(wire_format, group_context)?;
+    let signature =
+        sign_with_label::<P>(suite, sig_seed, b"FramedContentTBS", tbs.as_slice(), rng)?;
     Ok(AuthenticatedContent {
         wire_format,
         content,
@@ -81,9 +83,15 @@ pub fn sign_framed_content_cached<P: CryptoProvider>(
     sig_seed: &[u8; 32],
     rng: &mut impl CryptoRng,
 ) -> Result<AuthenticatedContent> {
-    let tbs = content.encode_tbs_with_gc_bytes(wire_format, group_context_bytes)?;
-    let signature =
-        sign_with_label_cached::<P>(suite, cached_sig, sig_seed, b"FramedContentTBS", &tbs, rng)?;
+    let tbs = content.encode_tbs_secret_with_gc_bytes(wire_format, group_context_bytes)?;
+    let signature = sign_with_label_cached::<P>(
+        suite,
+        cached_sig,
+        sig_seed,
+        b"FramedContentTBS",
+        tbs.as_slice(),
+        rng,
+    )?;
     Ok(AuthenticatedContent {
         wire_format,
         content,
@@ -183,11 +191,36 @@ pub fn protect_private_message_peek<P: CryptoProvider>(
     rng.fill_bytes(&mut reuse_guard);
     let nonce = apply_reuse_guard(gk.nonce.as_array(), &reuse_guard);
 
-    let mut pt_sw = SecretWriter::new();
+    // Pre-size `pt_sw` to exact wire length for Application messages (zero secret reallocations, F-16)
+    // and pad to a multiple of `padding_len` bytes (RFC 9420 §15.1, F-27).
+    let exact_base_len = match &auth_content.content.body {
+        FramedContentBody::Application(data) => Some(
+            crate::codec::opaque_wire_len(data.len())
+                + crate::codec::opaque_wire_len(auth_content.auth.signature.len()),
+        ),
+        _ => None,
+    };
+    let mut pt_sw = if let Some(base_len) = exact_base_len {
+        let pad = match padding_len {
+            0 => 0,
+            block => (block - (base_len % block)) % block,
+        };
+        SecretWriter::with_capacity(base_len + pad)
+    } else {
+        SecretWriter::with_capacity(512 + padding_len)
+    };
     auth_content.content.body.encode_body(pt_sw.writer())?;
     auth_content.auth.encode_for(ct, pt_sw.writer())?;
-    for _ in 0..padding_len {
-        pt_sw.writer().write_u8(0);
+    let pad = match padding_len {
+        0 => 0,
+        block => (block - (pt_sw.len() % block)) % block,
+    };
+    const ZEROS: [u8; 64] = [0u8; 64];
+    let mut rem = pad;
+    while rem > 0 {
+        let chunk = rem.min(ZEROS.len());
+        pt_sw.writer().write_bytes(&ZEROS[..chunk]);
+        rem -= chunk;
     }
 
     let content_aad = encode_private_content_aad(
@@ -215,12 +248,13 @@ pub fn protect_private_message_peek<P: CryptoProvider>(
         generation,
         reuse_guard,
     };
+    let sd_bytes = sd.to_secret_array();
     let encrypted_sender_data = P::aead_seal(
         suite,
         sd_gk.key.as_slice(),
         sd_gk.nonce.as_slice(),
         &sd_aad,
-        &sd.to_bytes()?,
+        sd_bytes.as_slice(),
     )?;
 
     Ok((
@@ -386,33 +420,63 @@ pub fn unprotect_private_message_peek_fast<'a, P: CryptoProvider>(
     )?);
 
     // 4. Decode PrivateMessageContent and CHECK NONZERO PADDING BEFORE SIGNATURE VERIFICATION
+    // Branchless OR-fold + constant-time zero check (F-32); wipe Application plaintext on error (F-16)!
     let mut r = Reader::new(plaintext.as_slice());
-    let body = FramedContentBody::decode_body(msg.content_type, &mut r)?;
-    let auth = FramedContentAuthData::decode_for(msg.content_type, &mut r)?;
-    if r.rest().iter().any(|&b| b != 0) {
+    let mut body = FramedContentBody::decode_body(msg.content_type, &mut r)?;
+    let auth = match FramedContentAuthData::decode_for(msg.content_type, &mut r) {
+        Ok(a) => a,
+        Err(e) => {
+            if let FramedContentBody::Application(ref mut app) = body {
+                app.zeroize();
+            }
+            return Err(e);
+        }
+    };
+    let mut pad_acc = 0u8;
+    for &b in r.rest() {
+        pad_acc |= b;
+    }
+    if !ct_eq(&[pad_acc], &[0u8]) {
+        if let FramedContentBody::Application(ref mut app) = body {
+            app.zeroize();
+        }
         return Err(Error::NonzeroPadding);
     }
 
-    // 5. Verify FramedContentTBS signature
-    let content = FramedContent {
+    // 5. Verify FramedContentTBS signature using zeroized `SecretBytes` TBS buffer (F-16)
+    let mut content = FramedContent {
         group_id: msg.group_id.clone(),
         epoch: msg.epoch,
         sender: Sender::Member(sender_data.leaf_index),
         authenticated_data: msg.authenticated_data.clone(),
         body,
     };
-    let tbs = if let Some(gc_b) = group_context_bytes {
-        content.encode_tbs_with_gc_bytes(WireFormat::PrivateMessage, Some(gc_b))?
+    let tbs_res = if let Some(gc_b) = group_context_bytes {
+        content.encode_tbs_secret_with_gc_bytes(WireFormat::PrivateMessage, Some(gc_b))
     } else {
-        content.encode_tbs(WireFormat::PrivateMessage, group_context)?
+        content.encode_tbs_secret(WireFormat::PrivateMessage, group_context)
     };
-    verify_with_label::<P>(
+    let tbs = match tbs_res {
+        Ok(t) => t,
+        Err(e) => {
+            if let FramedContentBody::Application(ref mut app) = content.body {
+                app.zeroize();
+            }
+            return Err(e);
+        }
+    };
+    if let Err(e) = verify_with_label::<P>(
         suite,
         sender_sig_pk,
         b"FramedContentTBS",
-        &tbs,
+        tbs.as_slice(),
         &auth.signature,
-    )?;
+    ) {
+        if let FramedContentBody::Application(ref mut app) = content.body {
+            app.zeroize();
+        }
+        return Err(e);
+    }
 
     Ok(UnprotectedPrivateMessage {
         sender_data,

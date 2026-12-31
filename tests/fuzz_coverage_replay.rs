@@ -80,7 +80,7 @@ fn replay_snapshot_coverage<P: CryptoProvider>() {
         let _ = peek_wire_header(data);
         if let Ok(restored) = Group::<P>::restore_verified(data, &mac_key, None, 0, 0) {
             let re = restored.snapshot(&mac_key).unwrap();
-            assert_eq!(re, *data);
+            assert_eq!(re.as_slice(), data.as_slice());
             real_v2_restored += 1;
             continue;
         }
@@ -259,7 +259,7 @@ fn replay_snapshot_coverage<P: CryptoProvider>() {
         cov.decrypt_ok += 1;
 
         let snap = bob.snapshot(&mac_key).unwrap();
-        let mut bad_snap = snap.clone();
+        let mut bad_snap = snap.as_slice().to_vec();
         bad_snap[0] ^= 0xff;
         assert!(Group::<P>::restore(&bad_snap, &mac_key, None, 0, 0).is_err());
         cov.tamper_rejected += 1;

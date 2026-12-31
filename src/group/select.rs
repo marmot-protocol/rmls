@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 use crate::commit::{AppliedProposals, apply_commit_proposals};
 use crate::crypto::CryptoProvider;
 use crate::extensions::{
-    AppComponentProcessor, AppDataUpdateOp, ExtensionSite, decode_dictionary, find_extension,
+    AppComponentProcessor, AppDataUpdateOp, COMP_APP_COMPONENTS, COMP_SAFE_AAD, ExtensionSite,
+    decode_dictionary, find_extension,
 };
 use crate::proposals::{PendingProposal, Proposal, ProposalOrRef, ProposalQueue};
 use crate::tree::RatchetTree;
@@ -33,13 +34,17 @@ fn proposal_priority(p: &Proposal) -> u8 {
         Proposal::SelfRemove => 0,
         Proposal::Remove(_) => 1,
         Proposal::GroupContextExtensions(_) => 2,
-        Proposal::Update(_) => 3,
-        Proposal::Add(_) => 4,
-        Proposal::AppDataUpdate { .. } => 5,
-        Proposal::AppEphemeral { .. } => 6,
-        Proposal::PreSharedKey(_) => 7,
-        Proposal::ReInit(_) => 8,
-        Proposal::ExternalInit(_) => 9,
+        Proposal::AppDataUpdate {
+            component_id: COMP_APP_COMPONENTS | COMP_SAFE_AAD,
+            ..
+        } => 3,
+        Proposal::Update(_) => 4,
+        Proposal::Add(_) => 5,
+        Proposal::AppDataUpdate { .. } => 6,
+        Proposal::AppEphemeral { .. } => 7,
+        Proposal::PreSharedKey(_) => 8,
+        Proposal::ReInit(_) => 9,
+        Proposal::ExternalInit(_) => 10,
     }
 }
 
@@ -353,51 +358,62 @@ pub(crate) fn select_and_apply_commit_proposals<P: CryptoProvider>(
         Err(err) if selected_pending.is_empty() => Err(err),
         Err(_) => {
             // Greedy resulting-state fallback: include mandatory pending SelfRemoves alongside
-            // effective inline proposals in the base list FIRST (since inline Remove(L) was
-            // superseded by pending SelfRemove(L)), then admit remaining pending proposals in
-            // priority order, cleanly skipping any proposal that fails against resulting state!
+            // effective inline proposals in the base list FIRST. If that base alone fails
+            // (e.g., an inline AppDataUpdate requires a component not supported by a peer whose
+            // pending Remove is in `other_pending`, or depends on a pending declaration update),
+            // seed with pending Removes + declaration AppDataUpdates first (F-19)!
             let (selected_srs, mut other_pending): (Vec<&PendingProposal>, Vec<&PendingProposal>) =
                 selected_pending
                     .into_iter()
                     .partition(|p| matches!(p.proposal, Proposal::SelfRemove));
-            let base_list = build_list(&selected_srs, &effective_inline);
-            let mut cur_applied = apply_commit_proposals::<P>(
-                suite,
-                group_context,
-                tree,
-                queue,
-                Sender::Member(own_leaf),
-                Some(own_leaf),
-                &base_list,
-                now_secs,
-                processor,
-            )?;
-            check_psks_available(&cur_applied.psks, psk_lookup)?;
-
             other_pending.sort_by_key(|p| proposal_priority(&p.proposal));
 
-            let mut kept: Vec<&PendingProposal> =
-                Vec::with_capacity(selected_srs.len() + other_pending.len());
-            kept.extend(selected_srs);
-            for cand in other_pending {
-                kept.push(cand);
-                let try_list = build_list(&kept, &effective_inline);
-                let ok = apply_commit_proposals::<P>(
+            let try_apply = |kept: &[&PendingProposal]| -> Result<AppliedProposals> {
+                let list = build_list(kept, &effective_inline);
+                let ap = apply_commit_proposals::<P>(
                     suite,
                     group_context,
                     tree,
                     queue,
                     Sender::Member(own_leaf),
                     Some(own_leaf),
-                    &try_list,
+                    &list,
                     now_secs,
                     processor,
-                )
-                .and_then(|ap| {
-                    check_psks_available(&ap.psks, psk_lookup)?;
-                    Ok(ap)
-                });
-                match ok {
+                )?;
+                check_psks_available(&ap.psks, psk_lookup)?;
+                Ok(ap)
+            };
+
+            let mut kept: Vec<&PendingProposal> =
+                Vec::with_capacity(selected_srs.len() + other_pending.len());
+            kept.extend(selected_srs);
+
+            let (mut cur_applied, remaining) = match try_apply(&kept) {
+                Ok(ap) => (ap, other_pending),
+                Err(_) => {
+                    // Seed with structurally valid pending Removes + component declarations first
+                    let (pre_seed, rest): (Vec<&PendingProposal>, Vec<&PendingProposal>) =
+                        other_pending.into_iter().partition(|p| {
+                            matches!(
+                                p.proposal,
+                                Proposal::Remove(_)
+                                    | Proposal::GroupContextExtensions(_)
+                                    | Proposal::AppDataUpdate {
+                                        component_id: COMP_APP_COMPONENTS | COMP_SAFE_AAD,
+                                        ..
+                                    }
+                            )
+                        });
+                    kept.extend(pre_seed);
+                    let ap = try_apply(&kept)?;
+                    (ap, rest)
+                }
+            };
+
+            for cand in remaining {
+                kept.push(cand);
+                match try_apply(&kept) {
                     Ok(ap) => cur_applied = ap,
                     Err(_) => {
                         kept.pop();

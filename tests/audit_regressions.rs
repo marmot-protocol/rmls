@@ -374,8 +374,9 @@ fn test_two_epoch_required_components_and_grease<P: CryptoProvider>() {
     );
     assert!(matches!(err, Err(Error::MissingRequiredComponent(5))));
 
-    // Now test GREASE (0x0A0A) & 0x0000 rejection in raw/inline ReInit and GCE
-    for bad_id in [0x0000u16, 0x0A0A, 0xFAFA] {
+    // Now test GREASE (0x0A0A, 0xEAEA) & 0x0000 rejection in raw/inline ReInit and GCE
+    // (0xFAFA is private use per RFC 9420 §13.5, NOT GREASE!)
+    for bad_id in [0x0000u16, 0x0A0A, 0xEAEA] {
         let reinit_bad = Proposal::ReInit(ReInitProposal {
             group_id: b"next".to_vec(),
             version: ProtocolVersion::Mls10,
@@ -396,9 +397,11 @@ fn test_two_epoch_required_components_and_grease<P: CryptoProvider>() {
         assert!(alice
             .create_commit(vec![gce_bad], false, vec![], false, Some(2000), &|_| None, &mut rng)
             .is_err());
-
+    }
+    // Draft-11 §7.5 component GREASE (0x0A0A..=0x7A7A) & 0x0000 rejected in SafeAAD
+    for bad_comp in [0x0000u16, 0x0A0A, 0x7A7A] {
         assert!(encode_safe_aad(&[ComponentData {
-            component_id: bad_id,
+            component_id: bad_comp,
             data: vec![],
         }])
         .is_err());
@@ -553,7 +556,7 @@ fn test_app_ack_and_media_types_all_sites() {
         .is_err());
     }
 
-    // Valid AppAck + valid MediaTypeList pass at all sites
+    // Valid MediaTypeList passes at LeafNode & GroupContext (rejected at KeyPackage & GroupInfo per draft-11 §6.2)
     let good_ack = encode_app_ack(&[MessageRange {
         sender: 0,
         first_generation: 2,
@@ -561,36 +564,46 @@ fn test_app_ack_and_media_types_all_sites() {
     }])
     .unwrap();
     let good_mt = encode_media_type_list(&[(b"text/plain", &[(b"charset", b"utf-8")])]).unwrap();
-    let good_dict = encode_dictionary(&[
+    let good_mt_dict = encode_dictionary(&[
         ComponentData {
             component_id: COMP_APP_COMPONENTS,
-            data: encode_component_list(&[COMP_CONTENT_MEDIA_TYPES, COMP_APP_ACK]).unwrap(),
+            data: encode_component_list(&[COMP_CONTENT_MEDIA_TYPES]).unwrap(),
         },
         ComponentData {
             component_id: COMP_CONTENT_MEDIA_TYPES,
             data: good_mt,
         },
-        ComponentData {
-            component_id: COMP_APP_ACK,
-            data: good_ack,
-        },
     ])
     .unwrap();
-    for site in [
-        ExtensionSite::LeafNode,
-        ExtensionSite::GroupContext,
-        ExtensionSite::KeyPackage,
-        ExtensionSite::GroupInfo,
-    ] {
+    for site in [ExtensionSite::LeafNode, ExtensionSite::GroupContext] {
         validate_extensions(
             &[Extension {
                 extension_type: Extension::APP_DATA_DICTIONARY,
-                extension_data: good_dict.clone(),
+                extension_data: good_mt_dict.clone(),
             }],
             site,
         )
         .unwrap();
     }
+    for site in [ExtensionSite::KeyPackage, ExtensionSite::GroupInfo] {
+        assert!(
+            validate_extensions(
+                &[Extension {
+                    extension_type: Extension::APP_DATA_DICTIONARY,
+                    extension_data: good_mt_dict.clone(),
+                }],
+                site,
+            )
+            .is_err()
+        );
+    }
+    // Valid AppAck passes in AppEphemeral proposal (rejected in AppDataDictionary per draft-11 §6.1)
+    Proposal::AppEphemeral {
+        component_id: COMP_APP_ACK,
+        data: good_ack,
+    }
+    .validate_syntax()
+    .unwrap();
 
     // LastResort detection (both legacy 0x000a and draft-11 component 4)
     let mut rng = DetRng(505);
@@ -694,7 +707,7 @@ fn test_ratchet_overflow_atomicity_and_snapshot<P: CryptoProvider>() {
     );
     assert!(matches!(err, Err(Error::MissingPsk)));
     assert_eq!(alice.revision(), rev_before);
-    assert_eq!(alice.snapshot(&mac_key).unwrap(), snap_before);
+    assert_eq!(alice.snapshot(&mac_key).unwrap().as_slice(), snap_before.as_slice());
 
     // 3. Monotonic revision overflow protection via snapshot at u64::MAX
     let mut snap_data = decode_snapshot::<P>(&snap_before, &mac_key, None, 0).unwrap();
@@ -720,7 +733,7 @@ fn test_ratchet_overflow_atomicity_and_snapshot<P: CryptoProvider>() {
         Group::<P>::restore(&snap_before, &mac_key, Some(alice.group_id()), rev_before + 1, 0),
         Err(Error::SnapshotRevisionRollback)
     ));
-    let mut tampered = snap_before.clone();
+    let mut tampered = snap_before.as_slice().to_vec();
     tampered[0] ^= 0xff;
     assert!(matches!(
         Group::<P>::restore(&tampered, &mac_key, None, 0, 0),
@@ -733,7 +746,7 @@ fn test_ratchet_overflow_atomicity_and_snapshot<P: CryptoProvider>() {
     let opt_bytes = encode_snapshot::<P>(&opt_data, &mac_key).unwrap();
     let restored = Group::<P>::restore(&opt_bytes, &mac_key, Some(alice.group_id()), 0, 0).unwrap();
     let resnap = restored.snapshot(&mac_key).unwrap();
-    assert_eq!(resnap, opt_bytes);
+    assert_eq!(resnap.as_slice(), opt_bytes.as_slice());
 
     // Unknown critical TLV (bit 0x8000 == 1) MUST be rejected!
     let mut crit_w = Writer::new();
@@ -1683,16 +1696,16 @@ fn test_phase5_audit_regressions<P: CryptoProvider>() {
             rng.fill_bytes(&mut s1);
             rng.fill_bytes(&mut s2);
             let (bkp, _) = Group::<P>::create_key_package(
-                suite, Credential::Basic(b"bob".to_vec()), &s2, full_caps(suite), default_lifetime(), vec![], vec![], &mut rng
+                suite, Credential::Basic(b"bob".to_vec()), &s2, full_caps(suite), default_lifetime(), reinit_exts.clone(), vec![], &mut rng
             ).unwrap();
             let (outsider_kp, _) = Group::<P>::create_key_package(
-                suite, Credential::Basic(b"outsider".to_vec()), &s2, full_caps(suite), default_lifetime(), vec![], vec![], &mut rng
+                suite, Credential::Basic(b"outsider".to_vec()), &s2, full_caps(suite), default_lifetime(), reinit_exts.clone(), vec![], &mut rng
             ).unwrap();
             // Wrong group_id, Application usage, or outsider member MUST fail
             assert!(matches!(
                 Group::<P>::create_resumption_group(
                     &alice, ResumptionPskUsage::Reinit, b"WRONG-ID".to_vec(), suite, reinit_exts.clone(),
-                    Credential::Basic(b"alice".to_vec()), &s1, full_caps(suite), default_lifetime(), vec![],
+                    Credential::Basic(b"alice".to_vec()), &s1, full_caps(suite), default_lifetime(), reinit_exts.clone(),
                     vec![bkp.clone()], Some(2000), GroupConfig::default(), &mut rng
                 ),
                 Err(Error::ReInitError)
@@ -1700,7 +1713,7 @@ fn test_phase5_audit_regressions<P: CryptoProvider>() {
             assert!(matches!(
                 Group::<P>::create_resumption_group(
                     &alice, ResumptionPskUsage::Reinit, b"reinit-strict".to_vec(), suite, reinit_exts.clone(),
-                    Credential::Basic(b"alice".to_vec()), &s1, full_caps(suite), default_lifetime(), vec![],
+                    Credential::Basic(b"alice".to_vec()), &s1, full_caps(suite), default_lifetime(), reinit_exts.clone(),
                     vec![outsider_kp], Some(2000), GroupConfig::default(), &mut rng
                 ),
                 Err(Error::ReInitError)
@@ -1708,15 +1721,15 @@ fn test_phase5_audit_regressions<P: CryptoProvider>() {
             assert!(matches!(
                 Group::<P>::create_resumption_group(
                     &alice, ResumptionPskUsage::Application, b"reinit-strict".to_vec(), suite, reinit_exts.clone(),
-                    Credential::Basic(b"alice".to_vec()), &s1, full_caps(suite), default_lifetime(), vec![],
+                    Credential::Basic(b"alice".to_vec()), &s1, full_caps(suite), default_lifetime(), reinit_exts.clone(),
                     vec![bkp.clone()], Some(2000), GroupConfig::default(), &mut rng
                 ),
                 Err(Error::ReInitError)
             ));
             // Exact matching SafeAAD ReInit succeeds!
             let (resumed, _w) = Group::<P>::create_resumption_group(
-                &alice, ResumptionPskUsage::Reinit, b"reinit-strict".to_vec(), suite, reinit_exts,
-                Credential::Basic(b"alice".to_vec()), &s1, full_caps(suite), default_lifetime(), vec![],
+                &alice, ResumptionPskUsage::Reinit, b"reinit-strict".to_vec(), suite, reinit_exts.clone(),
+                Credential::Basic(b"alice".to_vec()), &s1, full_caps(suite), default_lifetime(), reinit_exts,
                 vec![bkp], Some(2000), GroupConfig::default(), &mut rng
             ).unwrap();
             assert_eq!(resumed.group_id(), b"reinit-strict");

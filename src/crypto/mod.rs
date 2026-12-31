@@ -239,14 +239,20 @@ pub fn ref_hash<P: CryptoProvider>(
     Ok(P::hash(suite, w.as_slice()))
 }
 
-pub fn encode_sign_content(label: &[u8], content: &[u8]) -> Result<Vec<u8>> {
-    let mut w = Writer::with_capacity(12 + label.len() + content.len());
-    let mut full_label = Vec::with_capacity(8 + label.len());
-    full_label.extend_from_slice(b"MLS 1.0 ");
-    full_label.extend_from_slice(label);
-    w.write_opaque(&full_label)?;
-    w.write_opaque(content)?;
-    Ok(w.into_bytes())
+pub fn encode_sign_content(label: &[u8], content: &[u8]) -> Result<SecretBytes> {
+    let full_label_len = 8 + label.len();
+    let exact_len =
+        crate::codec::opaque_wire_len(full_label_len) + crate::codec::opaque_wire_len(content.len());
+    let mut sw = crate::codec::SecretWriter::with_capacity(exact_len);
+    {
+        let w = sw.writer();
+        w.write_varint(full_label_len)?;
+        w.write_bytes(b"MLS 1.0 ");
+        w.write_bytes(label);
+        w.write_opaque(content)?;
+    }
+    debug_assert_eq!(sw.len(), exact_len);
+    Ok(sw.into_secret_bytes())
 }
 
 pub fn sign_with_label<P: CryptoProvider>(
@@ -257,7 +263,7 @@ pub fn sign_with_label<P: CryptoProvider>(
     rng: &mut impl CryptoRng,
 ) -> Result<Vec<u8>> {
     let sign_content = encode_sign_content(label, content)?;
-    P::sign_raw(suite, seed32, &sign_content, rng)
+    P::sign_raw(suite, seed32, sign_content.as_slice(), rng)
 }
 
 /// Sign using a cached pre-expanded `ExpandedSigKey` when `P::USES_STANDARD_SIG` is true,
@@ -272,9 +278,9 @@ pub fn sign_with_label_cached<P: CryptoProvider>(
 ) -> Result<Vec<u8>> {
     let sign_content = encode_sign_content(label, content)?;
     if P::USES_STANDARD_SIG {
-        cached.sign_raw(&sign_content, rng)
+        cached.sign_raw(sign_content.as_slice(), rng)
     } else {
-        P::sign_raw(suite, seed32, &sign_content, rng)
+        P::sign_raw(suite, seed32, sign_content.as_slice(), rng)
     }
 }
 
@@ -286,7 +292,7 @@ pub fn verify_with_label<P: CryptoProvider>(
     signature: &[u8],
 ) -> Result<()> {
     let sign_content = encode_sign_content(label, content)?;
-    P::verify_raw(suite, pk, &sign_content, signature)
+    P::verify_raw(suite, pk, sign_content.as_slice(), signature)
 }
 
 /// Streaming zero-allocation HMAC-SHA256 over multiple slices (used for Snapshot v2 MAC + AAD
