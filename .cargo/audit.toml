@@ -1,0 +1,11 @@
+[advisories]
+# Documented triage disposition (#18):
+# RUSTSEC-2026-0173 (`proc-macro-error2 2.0.1`, unmaintained warning; zero known vulnerabilities)
+# appears in Cargo.lock, interop/Cargo.lock, and fuzz/Cargo.lock via `libcrux-*` crates (optional
+# `libcrux-ml-kem` -> `libcrux-intrinsics` in root; also `openmls_libcrux_crypto` ->
+# `libcrux-ml-dsa` / `libcrux-intrinsics` in interop/fuzz) behind inactive `cfg(hax)` ->
+# `core-models 0.0.7` -> `hax-lib 0.3.7` -> `hax-lib-macros 0.3.7`. It is never compiled across
+# default or `--features libcrux-pq` builds (`cargo tree -i proc-macro-error2` is empty in all
+# three workspaces). Remove this ignore once `RUSTSEC-2026-0173` no longer appears in any of the
+# three lockfiles.
+ignore = ["RUSTSEC-2026-0173"]

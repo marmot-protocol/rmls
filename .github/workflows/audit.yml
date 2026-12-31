@@ -1,0 +1,30 @@
+name: Lockfile Advisory Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: '1.100.1'
+      - name: Install pinned cargo-audit (0.23.0)
+        run: cargo install --locked cargo-audit --version 0.23.0
+      - name: Audit root, interop, and fuzz Cargo.lock files
+        run: |
+          cargo audit --deny warnings -f Cargo.lock
+          cargo audit --deny warnings -f interop/Cargo.lock
+          cargo audit --deny warnings -f fuzz/Cargo.lock
