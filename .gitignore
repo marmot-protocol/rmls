@@ -1,0 +1,11 @@
+/target
+/fuzz/target
+/fuzz/artifacts
+/fuzz/live-corpus
+/interop/target
+/fixtures/ietf
+/formal/lean/.lake
+/formal/tla/states
+*.tla.old
+.DS_Store
+*_TTrace_*

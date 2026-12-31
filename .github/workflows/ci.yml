@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Verify zero proc-macros in rmls normal dependency tree
+        run: |
+          TREE="$(cargo tree -p rmls -e normal --prefix depth)"
+          echo "$TREE"
+          if echo "$TREE" | grep -E 'proc-macro|syn |quote |serde_derive|thiserror-impl|zeroize_derive'; then
+            echo "FAIL: proc-macro crate leaked into rmls normal dependencies!"
+            exit 1
+          fi
+      - name: Clippy (-D warnings, --all-targets, default + libcrux-pq)
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features libcrux-pq -- -D warnings
+      - name: Fetch & verify IETF RFC 9420 test vectors
+        run: ./scripts/fetch-vectors.sh
+      - name: Test debug (default + libcrux-pq, incl. 256 KiB stack & PQ KATs)
+        run: |
+          cargo test
+          cargo test --features libcrux-pq
+      - name: Test release (default + libcrux-pq, incl. 460 IETF vectors & 500/1000 PQ scale)
+        run: |
+          cargo test --release
+          cargo test --release --features libcrux-pq
+      - name: Build Criterion benchmark target
+        run: cargo bench --no-run --features libcrux-pq
+
+  formal-verification:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Lean 4 (elan) & tla2tools.jar
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain stable
+          mkdir -p "$HOME/.local/share/rmls-tools"
+          curl -sSfL -o "$HOME/.local/share/rmls-tools/tla2tools.jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      - name: Install Kani verifier
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+      - name: Run Lean 4 + TLA+/TLC + live trace refinement + Kani
+        run: ./scripts/check-formal.sh
+
+  fuzz-replay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz
+      - name: Replay curated fuzz corpora & coverage assertions (both backends)
+        run: ./scripts/fuzz-replay.sh
+
+  interop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run cross-implementation differential interop (rmls-rc <-> rmls-libcrux <-> OpenMLS <-> mls-rs)
+        env:
+          RMLS_INTEROP_ROUNDS: "15"
+          RMLS_INTEROP_EPOCHS: "8"
+        run: cargo run --manifest-path interop/Cargo.toml --release

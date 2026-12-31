@@ -1,0 +1,58 @@
+name: Nightly Coverage-Guided Fuzzing
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Seconds per target per backend (default 18900 = 5h 15m, leaving 45m for build/cmin/cache within 6h runner limit)'
+        required: false
+        default: '18900'
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { backend: rustcrypto, target: fuzz_wire_roundtrip }
+          - { backend: rustcrypto, target: fuzz_snapshot_roundtrip }
+          - { backend: rustcrypto, target: fuzz_stateful_group }
+          - { backend: rustcrypto, target: fuzz_differential_peers }
+          - { backend: libcrux-pq, target: fuzz_wire_roundtrip }
+          - { backend: libcrux-pq, target: fuzz_snapshot_roundtrip }
+          - { backend: libcrux-pq, target: fuzz_stateful_group }
+          - { backend: libcrux-pq, target: fuzz_differential_peers }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz
+      - name: Restore persistent live corpus
+        uses: actions/cache@v4
+        with:
+          path: fuzz/live-corpus/${{ matrix.backend }}/${{ matrix.target }}
+          key: rmls-corpus-${{ matrix.backend }}-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            rmls-corpus-${{ matrix.backend }}-${{ matrix.target }}-
+      - name: Run 5h 15m coverage-guided libFuzzer + ASan + corpus minimization
+        env:
+          DURATION: ${{ github.event.inputs.duration || '18900' }}
+        run: |
+          LIVE="fuzz/live-corpus/${{ matrix.backend }}/${{ matrix.target }}"
+          SEED="fuzz/corpus/${{ matrix.target }}"
+          mkdir -p "$LIVE"
+          FEAT=""
+          if [ "${{ matrix.backend }}" = "libcrux-pq" ]; then FEAT="--features libcrux-pq"; fi
+          cargo +nightly fuzz run --fuzz-dir fuzz $FEAT "${{ matrix.target }}" \
+            "$LIVE" "$SEED" -- -max_len=65536 -max_total_time="$DURATION" -print_final_stats=1
+          cargo +nightly fuzz cmin --fuzz-dir fuzz $FEAT "${{ matrix.target }}" "$LIVE" || true
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.backend }}-${{ matrix.target }}
+          path: fuzz/artifacts/

@@ -1,0 +1,48 @@
+[workspace]
+
+[package]
+name = "rmls-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+default = []
+libcrux-pq = ["rmls/libcrux-pq"]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rand_core = "0.10"
+rmls = { path = ".." }
+tls_codec = { version = "0.5", features = ["mls"] }
+openmls = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
+openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
+openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
+
+[[bin]]
+name = "fuzz_wire_roundtrip"
+path = "fuzz_targets/fuzz_wire_roundtrip.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_snapshot_roundtrip"
+path = "fuzz_targets/fuzz_snapshot_roundtrip.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_stateful_group"
+path = "fuzz_targets/fuzz_stateful_group.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_differential_peers"
+path = "fuzz_targets/fuzz_differential_peers.rs"
+doc = false
+bench = false

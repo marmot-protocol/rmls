@@ -1,0 +1,54 @@
+[package]
+name = "rmls"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/marmot-protocol/rmls"
+description = "Clean-room, #![forbid(unsafe_code)], Sans-I/O RFC 9420 MLS + draft-ietf-mls-extensions-11 library"
+
+[features]
+default = []
+libcrux-pq = ["dep:libcrux-ml-kem"]
+
+[dependencies]
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
+hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "zeroize"] }
+ml-kem = { version = "0.3", default-features = false, features = ["alloc", "hazmat", "zeroize"] }
+rand_core = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+sha3 = { version = "0.12", default-features = false, features = ["zeroize"] }
+shake = { version = "0.1", default-features = false, features = ["zeroize"] }
+subtle = { version = "2.6", default-features = false }
+x25519-dalek = { version = "3.0", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+
+libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768"], optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+hex = "0.4"
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "mls_benchmarks"
+harness = false
+
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 2
+
+[profile.dev.package.ml-kem]
+opt-level = 2
+
+[profile.dev.package.ml-dsa]
+opt-level = 2
+
+[workspace]
+members = ["."]
+exclude = ["interop", "fuzz"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

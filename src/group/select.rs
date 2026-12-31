@@ -1,0 +1,406 @@
+//! RFC 9420 §12.2 & draft-11 §6.3.1 conflict-tolerant pending proposal selection for `create_commit`.
+//! Validates pending proposals against the resulting commit state so uncommittable or stale
+//! pending proposals are cleanly skipped and reported in `skipped_proposal_refs` instead of
+//! deadlocking `create_commit`.
+
+use std::collections::BTreeSet;
+
+use crate::commit::{AppliedProposals, apply_commit_proposals};
+use crate::crypto::CryptoProvider;
+use crate::extensions::{
+    AppComponentProcessor, AppDataUpdateOp, ExtensionSite, decode_dictionary, find_extension,
+};
+use crate::proposals::{PendingProposal, Proposal, ProposalOrRef, ProposalQueue};
+use crate::tree::RatchetTree;
+use crate::types::{
+    CipherSuite, Error, Extension, GroupContext, Node, PreSharedKeyId, Result, SecretBytes, Sender,
+};
+
+fn check_psks_available(
+    psks: &[PreSharedKeyId],
+    psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
+) -> Result<()> {
+    for pid in psks {
+        if psk_lookup(pid).is_none() {
+            return Err(Error::MissingPsk);
+        }
+    }
+    Ok(())
+}
+
+fn proposal_priority(p: &Proposal) -> u8 {
+    match p {
+        Proposal::SelfRemove => 0,
+        Proposal::Remove(_) => 1,
+        Proposal::GroupContextExtensions(_) => 2,
+        Proposal::Update(_) => 3,
+        Proposal::Add(_) => 4,
+        Proposal::AppDataUpdate { .. } => 5,
+        Proposal::AppEphemeral { .. } => 6,
+        Proposal::PreSharedKey(_) => 7,
+        Proposal::ReInit(_) => 8,
+        Proposal::ExternalInit(_) => 9,
+    }
+}
+
+/// Select valid, non-conflicting pending proposal references alongside `inline_proposals`,
+/// returning `(selected_refs_and_inline_props, applied_result, skipped_pending_refs)`.
+/// - Draft-11 §6.3.1: pending `SelfRemove` from another member ALWAYS takes precedence over a
+///   conflicting inline or pending `Remove` for the same leaf.
+/// - Fast path validates once; if any pending proposal fails against the resulting epoch state
+///   (e.g. unsupported ext/cred/proposal cap, duplicate Add/Update key, expired KP, missing PSK,
+///   undeclared component, or opted-out outsider Add), falls back to greedy per-proposal filtering.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_and_apply_commit_proposals<P: CryptoProvider>(
+    suite: CipherSuite,
+    own_leaf: u32,
+    group_context: &GroupContext,
+    tree: &RatchetTree,
+    queue: &ProposalQueue,
+    inline_proposals: Vec<Proposal>,
+    include_pending: bool,
+    allow_new_member_proposals: bool,
+    now_secs: Option<u64>,
+    processor: Option<&AppComponentProcessor<'_>>,
+    psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
+) -> Result<(Vec<ProposalOrRef>, AppliedProposals, Vec<Vec<u8>>)> {
+    let pending = &queue.pending;
+    let mut skipped_proposal_refs: Vec<Vec<u8>> = Vec::new();
+    let inline_has_reinit = inline_proposals
+        .iter()
+        .any(|p| matches!(p, Proposal::ReInit(_)));
+
+    if !include_pending {
+        // Draft-11 §6.3.1: When creating a Commit (unless ReInit), every queued SelfRemove
+        // from another member MUST be included (inline Remove does NOT supersede SelfRemove!).
+        let is_reinit = inline_proposals.len() == 1 && inline_has_reinit;
+        if !is_reinit {
+            let uncovered_sr = pending.iter().any(|p| {
+                matches!(p.proposal, Proposal::SelfRemove)
+                    && matches!(p.sender, Sender::Member(l) if l != own_leaf)
+            });
+            if uncovered_sr {
+                return Err(Error::MissingSelfRemove);
+            }
+        }
+        let refs_and_props: Vec<ProposalOrRef> = inline_proposals
+            .into_iter()
+            .map(|p| ProposalOrRef::Proposal(Box::new(p)))
+            .collect();
+        let applied = apply_commit_proposals::<P>(
+            suite,
+            group_context,
+            tree,
+            queue,
+            Sender::Member(own_leaf),
+            Some(own_leaf),
+            &refs_and_props,
+            now_secs,
+            processor,
+        )?;
+        check_psks_available(&applied.psks, psk_lookup)?;
+        return Ok((refs_and_props, applied, skipped_proposal_refs));
+    }
+
+    // Collect pending SelfRemove leaves (from other members) FIRST: draft-11 §6.3.1 mandates
+    // pending SelfRemove takes precedence over any Remove (inline OR pending) for the same leaf!
+    let mut pending_self_remove_leaves: Vec<u32> = Vec::new();
+    if !inline_has_reinit {
+        for p in pending {
+            if matches!(p.proposal, Proposal::SelfRemove)
+                && let Sender::Member(l) = p.sender
+                && l != own_leaf
+                && !pending_self_remove_leaves.contains(&l)
+            {
+                pending_self_remove_leaves.push(l);
+            }
+        }
+    }
+
+    // Filter out any inline Remove(L) superseded by a pending SelfRemove(L)
+    let effective_inline: Vec<Proposal> = inline_proposals
+        .into_iter()
+        .filter(|p| {
+            !matches!(p, Proposal::Remove(l) if pending_self_remove_leaves.contains(l))
+        })
+        .collect();
+
+    let inline_removes: Vec<u32> = effective_inline
+        .iter()
+        .filter_map(|p| match p {
+            Proposal::Remove(l) => Some(*l),
+            _ => None,
+        })
+        .collect();
+    let inline_has_gce = effective_inline
+        .iter()
+        .any(|p| matches!(p, Proposal::GroupContextExtensions(_)));
+
+    let mut removed_targets = inline_removes.clone();
+    for &l in &pending_self_remove_leaves {
+        if !removed_targets.contains(&l) {
+            removed_targets.push(l);
+        }
+    }
+    let mut latest_update_idx: Vec<(u32, usize)> = Vec::new();
+    for (idx, p) in pending.iter().enumerate() {
+        match (&p.proposal, p.sender) {
+            (Proposal::Remove(l), _) if *l != own_leaf => {
+                if !removed_targets.contains(l) {
+                    removed_targets.push(*l);
+                }
+            }
+            (Proposal::Update(_), Sender::Member(l)) if l != own_leaf => {
+                if let Some(slot) = latest_update_idx.iter_mut().find(|(k, _)| *k == l) {
+                    slot.1 = idx;
+                } else {
+                    latest_update_idx.push((l, idx));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Track active tree keys (excluding removed leaves) + inline Adds for duplicate-Add filtering
+    let mut active_eks: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut active_sks: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for (idx, maybe_node) in tree.nodes().iter().enumerate() {
+        match maybe_node.as_deref() {
+            Some(Node::Leaf(l)) => {
+                let leaf_i = (idx / 2) as u32;
+                if !removed_targets.contains(&leaf_i) {
+                    active_eks.insert(l.encryption_key.clone());
+                    active_sks.insert(l.signature_key.clone());
+                }
+            }
+            Some(Node::Parent(p)) => {
+                active_eks.insert(p.encryption_key.clone());
+            }
+            None => {}
+        }
+    }
+    for p in &effective_inline {
+        if let Proposal::Add(kp) = p {
+            active_eks.insert(kp.leaf_node.encryption_key.clone());
+            active_sks.insert(kp.leaf_node.signature_key.clone());
+        }
+    }
+
+    // Track AppDataUpdate component states (mandatory draft-11 §4.7 conflict/presence rules
+    // apply even when a custom AppComponentProcessor is installed!)
+    let existing_dict_ids: BTreeSet<u16> =
+        find_extension(&group_context.extensions, Extension::APP_DATA_DICTIONARY)
+            .and_then(|b| decode_dictionary(b, ExtensionSite::GroupContext).ok())
+            .map(|d| d.into_iter().map(|c| c.component_id).collect())
+            .unwrap_or_default();
+    let mut app_removed_ids: BTreeSet<u16> = BTreeSet::new();
+    let mut app_updated_ids: BTreeSet<u16> = BTreeSet::new();
+    for p in &effective_inline {
+        if let Proposal::AppDataUpdate { component_id, op } = p {
+            match op {
+                AppDataUpdateOp::Remove => {
+                    app_removed_ids.insert(*component_id);
+                }
+                AppDataUpdateOp::Update(_) => {
+                    app_updated_ids.insert(*component_id);
+                }
+            }
+        }
+    }
+
+    let mut emitted_removes: Vec<u32> = inline_removes;
+    let mut emitted_gce = inline_has_gce;
+    let mut emitted_psks: Vec<PreSharedKeyId> = effective_inline
+        .iter()
+        .filter_map(|p| match p {
+            Proposal::PreSharedKey(id) => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+
+    let mut selected_pending: Vec<&PendingProposal> = Vec::new();
+    if inline_has_reinit {
+        for p in pending {
+            skipped_proposal_refs.push(p.reference.clone());
+        }
+    } else {
+        for (idx, p) in pending.iter().enumerate() {
+            if p.sender == Sender::NewMemberProposal && !allow_new_member_proposals {
+                skipped_proposal_refs.push(p.reference.clone());
+                continue;
+            }
+            if p.sender == Sender::Member(own_leaf)
+                && matches!(p.proposal, Proposal::SelfRemove | Proposal::Update(_))
+            {
+                skipped_proposal_refs.push(p.reference.clone());
+                continue;
+            }
+            let mut include = false;
+            match (&p.proposal, p.sender) {
+                (Proposal::ReInit(_), _) => {
+                    if pending.len() == 1 && effective_inline.is_empty() {
+                        include = true;
+                    }
+                }
+                (Proposal::SelfRemove, Sender::Member(l)) => {
+                    if !emitted_removes.contains(&l) {
+                        emitted_removes.push(l);
+                        include = true;
+                    }
+                }
+                (Proposal::Remove(l), _) => {
+                    if *l != own_leaf
+                        && !emitted_removes.contains(l)
+                        && !pending_self_remove_leaves.contains(l)
+                    {
+                        emitted_removes.push(*l);
+                        include = true;
+                    }
+                }
+                (Proposal::Update(_), Sender::Member(l)) => {
+                    let is_latest = latest_update_idx
+                        .iter()
+                        .any(|&(k, li)| k == l && li == idx);
+                    if is_latest && !removed_targets.contains(&l) {
+                        include = true;
+                    }
+                }
+                (Proposal::Add(kp), _) => {
+                    let dup_ek = active_eks.contains(&kp.leaf_node.encryption_key);
+                    let dup_sk = active_sks.contains(&kp.leaf_node.signature_key);
+                    if !dup_ek && !dup_sk {
+                        active_eks.insert(kp.leaf_node.encryption_key.clone());
+                        active_sks.insert(kp.leaf_node.signature_key.clone());
+                        include = true;
+                    }
+                }
+                (Proposal::GroupContextExtensions(_), _) => {
+                    if !emitted_gce {
+                        emitted_gce = true;
+                        include = true;
+                    }
+                }
+                (Proposal::AppDataUpdate { component_id, op }, _) => match op {
+                    AppDataUpdateOp::Remove => {
+                        if existing_dict_ids.contains(component_id)
+                            && !app_removed_ids.contains(component_id)
+                            && !app_updated_ids.contains(component_id)
+                        {
+                            app_removed_ids.insert(*component_id);
+                            include = true;
+                        }
+                    }
+                    AppDataUpdateOp::Update(_) => {
+                        if !app_removed_ids.contains(component_id) {
+                            app_updated_ids.insert(*component_id);
+                            include = true;
+                        }
+                    }
+                },
+                (Proposal::PreSharedKey(pid), _) => {
+                    if !emitted_psks.contains(pid) && psk_lookup(pid).is_some() {
+                        emitted_psks.push(pid.clone());
+                        include = true;
+                    }
+                }
+                _ => include = true,
+            }
+            if include {
+                selected_pending.push(p);
+            } else {
+                skipped_proposal_refs.push(p.reference.clone());
+            }
+        }
+    }
+
+    let build_list = |kept: &[&PendingProposal], inline: &[Proposal]| -> Vec<ProposalOrRef> {
+        let mut out = Vec::with_capacity(kept.len() + inline.len());
+        for p in kept {
+            out.push(ProposalOrRef::Reference(p.reference.clone()));
+        }
+        for p in inline {
+            out.push(ProposalOrRef::Proposal(Box::new(p.clone())));
+        }
+        out
+    };
+
+    // Fast path: try all structurally selected pending proposals + inline proposals in one pass!
+    let fast_list = build_list(&selected_pending, &effective_inline);
+    let fast_res = apply_commit_proposals::<P>(
+        suite,
+        group_context,
+        tree,
+        queue,
+        Sender::Member(own_leaf),
+        Some(own_leaf),
+        &fast_list,
+        now_secs,
+        processor,
+    )
+    .and_then(|ap| {
+        check_psks_available(&ap.psks, psk_lookup)?;
+        Ok(ap)
+    });
+
+    match fast_res {
+        Ok(applied) => Ok((fast_list, applied, skipped_proposal_refs)),
+        Err(err) if selected_pending.is_empty() => Err(err),
+        Err(_) => {
+            // Greedy resulting-state fallback: include mandatory pending SelfRemoves alongside
+            // effective inline proposals in the base list FIRST (since inline Remove(L) was
+            // superseded by pending SelfRemove(L)), then admit remaining pending proposals in
+            // priority order, cleanly skipping any proposal that fails against resulting state!
+            let (selected_srs, mut other_pending): (Vec<&PendingProposal>, Vec<&PendingProposal>) =
+                selected_pending
+                    .into_iter()
+                    .partition(|p| matches!(p.proposal, Proposal::SelfRemove));
+            let base_list = build_list(&selected_srs, &effective_inline);
+            let mut cur_applied = apply_commit_proposals::<P>(
+                suite,
+                group_context,
+                tree,
+                queue,
+                Sender::Member(own_leaf),
+                Some(own_leaf),
+                &base_list,
+                now_secs,
+                processor,
+            )?;
+            check_psks_available(&cur_applied.psks, psk_lookup)?;
+
+            other_pending.sort_by_key(|p| proposal_priority(&p.proposal));
+
+            let mut kept: Vec<&PendingProposal> =
+                Vec::with_capacity(selected_srs.len() + other_pending.len());
+            kept.extend(selected_srs);
+            for cand in other_pending {
+                kept.push(cand);
+                let try_list = build_list(&kept, &effective_inline);
+                let ok = apply_commit_proposals::<P>(
+                    suite,
+                    group_context,
+                    tree,
+                    queue,
+                    Sender::Member(own_leaf),
+                    Some(own_leaf),
+                    &try_list,
+                    now_secs,
+                    processor,
+                )
+                .and_then(|ap| {
+                    check_psks_available(&ap.psks, psk_lookup)?;
+                    Ok(ap)
+                });
+                match ok {
+                    Ok(ap) => cur_applied = ap,
+                    Err(_) => {
+                        kept.pop();
+                        skipped_proposal_refs.push(cand.reference.clone());
+                    }
+                }
+            }
+            let final_list = build_list(&kept, &effective_inline);
+            Ok((final_list, cur_applied, skipped_proposal_refs))
+        }
+    }
+}

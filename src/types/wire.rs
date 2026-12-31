@@ -1,0 +1,545 @@
+//! RFC 9420 compound wire structures (`LeafNode`, `ParentNode`, `KeyPackage`, `GroupContext`,
+//! `GroupInfo`, `UpdatePath`, `PreSharedKeyId`, `GroupSecrets`, `Welcome`, `RequiredCapabilities`,
+//! `ExternalSender`).
+
+use crate::codec::{Decode, Encode, Reader, Writer};
+use crate::types::{
+    Capabilities, CipherSuite, Credential, Error, Extension, Lifetime, MAX_CAPABILITIES,
+    MAX_EXTENSIONS, MAX_PSKS, MAX_TREE_NODES, MAX_UNMERGED_LEAVES, ProtocolVersion, Result,
+    SecretBytes,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeafNodeSource {
+    KeyPackage(Lifetime),
+    Update,
+    Commit(Vec<u8>),
+}
+
+impl LeafNodeSource {
+    pub const fn tag(&self) -> u8 {
+        match self {
+            Self::KeyPackage(_) => 1,
+            Self::Update => 2,
+            Self::Commit(_) => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeafNode {
+    pub encryption_key: Vec<u8>,
+    pub signature_key: Vec<u8>,
+    pub credential: Credential,
+    pub capabilities: Capabilities,
+    pub leaf_node_source: LeafNodeSource,
+    pub extensions: Vec<Extension>,
+    pub signature: Vec<u8>,
+}
+
+impl LeafNode {
+    pub fn encode_tbs(&self, group_id: Option<&[u8]>, leaf_index: Option<u32>) -> Result<Vec<u8>> {
+        let mut w = Writer::new();
+        self.encode_unsigned(&mut w)?;
+        match self.leaf_node_source {
+            LeafNodeSource::KeyPackage(_) => {}
+            LeafNodeSource::Update | LeafNodeSource::Commit(_) => {
+                let gid = group_id.ok_or(Error::InvalidLeafNode)?;
+                let idx = leaf_index.ok_or(Error::InvalidLeafNode)?;
+                w.write_opaque(gid)?;
+                w.write_u32(idx);
+            }
+        }
+        Ok(w.into_bytes())
+    }
+
+    pub fn encode_unsigned(&self, w: &mut Writer) -> Result<()> {
+        w.write_opaque(&self.encryption_key)?;
+        w.write_opaque(&self.signature_key)?;
+        self.credential.encode(w)?;
+        self.capabilities.encode(w)?;
+        w.write_u8(self.leaf_node_source.tag());
+        match &self.leaf_node_source {
+            LeafNodeSource::KeyPackage(lt) => lt.encode(w)?,
+            LeafNodeSource::Update => {}
+            LeafNodeSource::Commit(parent_hash) => w.write_opaque(parent_hash)?,
+        }
+        w.write_vec(&self.extensions)
+    }
+}
+
+impl Encode for LeafNode {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        self.encode_unsigned(w)?;
+        w.write_opaque(&self.signature)
+    }
+}
+
+impl Decode for LeafNode {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let encryption_key = r.read_opaque()?;
+        let signature_key = r.read_opaque()?;
+        let credential = Credential::decode(r)?;
+        let capabilities = Capabilities::decode(r)?;
+        let leaf_node_source = match r.read_u8()? {
+            1 => LeafNodeSource::KeyPackage(Lifetime::decode(r)?),
+            2 => LeafNodeSource::Update,
+            3 => LeafNodeSource::Commit(r.read_opaque()?),
+            other => return Err(Error::UnsupportedLeafNodeSource(other)),
+        };
+        let extensions = r.read_vec(MAX_EXTENSIONS)?;
+        let signature = r.read_opaque()?;
+        Ok(Self {
+            encryption_key,
+            signature_key,
+            credential,
+            capabilities,
+            leaf_node_source,
+            extensions,
+            signature,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentNode {
+    pub encryption_key: Vec<u8>,
+    pub parent_hash: Vec<u8>,
+    pub unmerged_leaves: Vec<u32>,
+}
+
+impl Encode for ParentNode {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        w.write_opaque(&self.encryption_key)?;
+        w.write_opaque(&self.parent_hash)?;
+        w.write_u32_vec(&self.unmerged_leaves)
+    }
+}
+
+impl Decode for ParentNode {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            encryption_key: r.read_opaque()?,
+            parent_hash: r.read_opaque()?,
+            unmerged_leaves: r.read_u32_vec(MAX_UNMERGED_LEAVES)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Node {
+    Leaf(LeafNode),
+    Parent(ParentNode),
+}
+
+impl Encode for Node {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        match self {
+            Self::Leaf(l) => {
+                w.write_u8(1);
+                l.encode(w)
+            }
+            Self::Parent(p) => {
+                w.write_u8(2);
+                p.encode(w)
+            }
+        }
+    }
+}
+
+impl Decode for Node {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        match r.read_u8()? {
+            1 => Ok(Self::Leaf(LeafNode::decode(r)?)),
+            2 => Ok(Self::Parent(ParentNode::decode(r)?)),
+            _ => Err(Error::InvalidLeafNode),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyPackage {
+    pub version: ProtocolVersion,
+    pub cipher_suite: CipherSuite,
+    pub init_key: Vec<u8>,
+    pub leaf_node: LeafNode,
+    pub extensions: Vec<Extension>,
+    pub signature: Vec<u8>,
+}
+
+impl KeyPackage {
+    pub fn encode_tbs(&self) -> Result<Vec<u8>> {
+        let mut w = Writer::new();
+        self.version.encode(&mut w)?;
+        self.cipher_suite.encode(&mut w)?;
+        w.write_opaque(&self.init_key)?;
+        self.leaf_node.encode(&mut w)?;
+        w.write_vec(&self.extensions)?;
+        Ok(w.into_bytes())
+    }
+}
+
+impl Encode for KeyPackage {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        self.version.encode(w)?;
+        self.cipher_suite.encode(w)?;
+        w.write_opaque(&self.init_key)?;
+        self.leaf_node.encode(w)?;
+        w.write_vec(&self.extensions)?;
+        w.write_opaque(&self.signature)
+    }
+}
+
+impl Decode for KeyPackage {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            version: ProtocolVersion::decode(r)?,
+            cipher_suite: CipherSuite::decode(r)?,
+            init_key: r.read_opaque()?,
+            leaf_node: LeafNode::decode(r)?,
+            extensions: r.read_vec(MAX_EXTENSIONS)?,
+            signature: r.read_opaque()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupContext {
+    pub version: ProtocolVersion,
+    pub cipher_suite: CipherSuite,
+    pub group_id: Vec<u8>,
+    pub epoch: u64,
+    pub tree_hash: Vec<u8>,
+    pub confirmed_transcript_hash: Vec<u8>,
+    pub extensions: Vec<Extension>,
+}
+
+impl Encode for GroupContext {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        self.version.encode(w)?;
+        self.cipher_suite.encode(w)?;
+        w.write_opaque(&self.group_id)?;
+        w.write_u64(self.epoch);
+        w.write_opaque(&self.tree_hash)?;
+        w.write_opaque(&self.confirmed_transcript_hash)?;
+        w.write_vec(&self.extensions)
+    }
+}
+
+impl Decode for GroupContext {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            version: ProtocolVersion::decode(r)?,
+            cipher_suite: CipherSuite::decode(r)?,
+            group_id: r.read_opaque()?,
+            epoch: r.read_u64()?,
+            tree_hash: r.read_opaque()?,
+            confirmed_transcript_hash: r.read_opaque()?,
+            extensions: r.read_vec(MAX_EXTENSIONS)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupInfo {
+    pub group_context: GroupContext,
+    pub extensions: Vec<Extension>,
+    pub confirmation_tag: Vec<u8>,
+    pub signer: u32,
+    pub signature: Vec<u8>,
+}
+
+impl GroupInfo {
+    pub fn encode_tbs(&self) -> Result<Vec<u8>> {
+        let mut w = Writer::new();
+        self.group_context.encode(&mut w)?;
+        w.write_vec(&self.extensions)?;
+        w.write_opaque(&self.confirmation_tag)?;
+        w.write_u32(self.signer);
+        Ok(w.into_bytes())
+    }
+}
+
+impl Encode for GroupInfo {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        self.group_context.encode(w)?;
+        w.write_vec(&self.extensions)?;
+        w.write_opaque(&self.confirmation_tag)?;
+        w.write_u32(self.signer);
+        w.write_opaque(&self.signature)
+    }
+}
+
+impl Decode for GroupInfo {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            group_context: GroupContext::decode(r)?,
+            extensions: r.read_vec(MAX_EXTENSIONS)?,
+            confirmation_tag: r.read_opaque()?,
+            signer: r.read_u32()?,
+            signature: r.read_opaque()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HpkeCiphertext {
+    pub kem_output: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+}
+
+impl Encode for HpkeCiphertext {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        w.write_opaque(&self.kem_output)?;
+        w.write_opaque(&self.ciphertext)
+    }
+}
+
+impl Decode for HpkeCiphertext {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            kem_output: r.read_opaque()?,
+            ciphertext: r.read_opaque()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatePathNode {
+    pub encryption_key: Vec<u8>,
+    pub encrypted_path_secret: Vec<HpkeCiphertext>,
+}
+
+impl Encode for UpdatePathNode {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        w.write_opaque(&self.encryption_key)?;
+        w.write_vec(&self.encrypted_path_secret)
+    }
+}
+
+impl Decode for UpdatePathNode {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            encryption_key: r.read_opaque()?,
+            encrypted_path_secret: r.read_vec(MAX_TREE_NODES)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatePath {
+    pub leaf_node: LeafNode,
+    pub nodes: Vec<UpdatePathNode>,
+}
+
+impl Encode for UpdatePath {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        self.leaf_node.encode(w)?;
+        w.write_vec(&self.nodes)
+    }
+}
+
+impl Decode for UpdatePath {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            leaf_node: LeafNode::decode(r)?,
+            nodes: r.read_vec(64)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ResumptionPskUsage {
+    Application = 1,
+    Reinit = 2,
+    Branch = 3,
+}
+
+impl ResumptionPskUsage {
+    pub const fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            1 => Ok(Self::Application),
+            2 => Ok(Self::Reinit),
+            3 => Ok(Self::Branch),
+            _ => Err(Error::UnsupportedResumptionUsage(v)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Psk {
+    External(Vec<u8>),
+    Resumption {
+        usage: ResumptionPskUsage,
+        psk_group_id: Vec<u8>,
+        psk_epoch: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PreSharedKeyId {
+    pub psk: Psk,
+    pub psk_nonce: Vec<u8>,
+}
+
+impl Encode for PreSharedKeyId {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        match &self.psk {
+            Psk::External(id) => {
+                w.write_u8(1);
+                w.write_opaque(id)?;
+            }
+            Psk::Resumption {
+                usage,
+                psk_group_id,
+                psk_epoch,
+            } => {
+                w.write_u8(2);
+                w.write_u8(*usage as u8);
+                w.write_opaque(psk_group_id)?;
+                w.write_u64(*psk_epoch);
+            }
+        }
+        w.write_opaque(&self.psk_nonce)
+    }
+}
+
+impl Decode for PreSharedKeyId {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let psk = match r.read_u8()? {
+            1 => Psk::External(r.read_opaque()?),
+            2 => Psk::Resumption {
+                usage: ResumptionPskUsage::from_u8(r.read_u8()?)?,
+                psk_group_id: r.read_opaque()?,
+                psk_epoch: r.read_u64()?,
+            },
+            other => return Err(Error::UnsupportedPskType(other)),
+        };
+        let psk_nonce = r.read_opaque()?;
+        Ok(Self { psk, psk_nonce })
+    }
+}
+
+/// Welcome `GroupSecrets` holding zeroized `SecretBytes` for `joiner_secret` and `path_secret`.
+#[derive(Debug, Clone)]
+pub struct GroupSecrets {
+    pub joiner_secret: SecretBytes,
+    pub path_secret: Option<SecretBytes>,
+    pub psks: Vec<PreSharedKeyId>,
+}
+
+impl Encode for GroupSecrets {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        w.write_opaque(self.joiner_secret.as_slice())?;
+        w.write_option(&self.path_secret, |ps, w2| w2.write_opaque(ps.as_slice()))?;
+        w.write_vec(&self.psks)
+    }
+}
+
+impl Decode for GroupSecrets {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let joiner_secret = SecretBytes::new(r.read_opaque()?);
+        let path_secret = r.read_option(|sr| Ok(SecretBytes::new(sr.read_opaque()?)))?;
+        let psks = r.read_vec(MAX_PSKS)?;
+        Ok(Self {
+            joiner_secret,
+            path_secret,
+            psks,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncryptedGroupSecrets {
+    pub new_member: Vec<u8>,
+    pub encrypted_group_secrets: HpkeCiphertext,
+}
+
+impl Encode for EncryptedGroupSecrets {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        w.write_opaque(&self.new_member)?;
+        self.encrypted_group_secrets.encode(w)
+    }
+}
+
+impl Decode for EncryptedGroupSecrets {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            new_member: r.read_opaque()?,
+            encrypted_group_secrets: HpkeCiphertext::decode(r)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Welcome {
+    pub cipher_suite: CipherSuite,
+    pub secrets: Vec<EncryptedGroupSecrets>,
+    pub encrypted_group_info: Vec<u8>,
+}
+
+impl Encode for Welcome {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        self.cipher_suite.encode(w)?;
+        w.write_vec(&self.secrets)?;
+        w.write_opaque(&self.encrypted_group_info)
+    }
+}
+
+impl Decode for Welcome {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            cipher_suite: CipherSuite::decode(r)?,
+            secrets: r.read_vec(MAX_TREE_NODES)?,
+            encrypted_group_info: r.read_opaque()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredCapabilities {
+    pub extension_types: Vec<u16>,
+    pub proposal_types: Vec<u16>,
+    pub credential_types: Vec<u16>,
+}
+
+impl Encode for RequiredCapabilities {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        w.write_u16_vec(&self.extension_types)?;
+        w.write_u16_vec(&self.proposal_types)?;
+        w.write_u16_vec(&self.credential_types)
+    }
+}
+
+impl Decode for RequiredCapabilities {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            extension_types: r.read_u16_vec(MAX_CAPABILITIES)?,
+            proposal_types: r.read_u16_vec(MAX_CAPABILITIES)?,
+            credential_types: r.read_u16_vec(MAX_CAPABILITIES)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSender {
+    pub signature_key: Vec<u8>,
+    pub credential: Credential,
+}
+
+impl Encode for ExternalSender {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        w.write_opaque(&self.signature_key)?;
+        self.credential.encode(w)
+    }
+}
+
+impl Decode for ExternalSender {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            signature_key: r.read_opaque()?,
+            credential: Credential::decode(r)?,
+        })
+    }
+}
