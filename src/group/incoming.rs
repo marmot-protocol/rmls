@@ -141,6 +141,9 @@ impl<P: CryptoProvider> Group<P> {
         processor: Option<&AppComponentProcessor<'_>>,
         psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
     ) -> Result<ProcessedMessage<P>> {
+        if self.evicted {
+            return Err(Error::GroupEvicted);
+        }
         if pm.group_id != self.group_context.group_id {
             return Err(Error::GroupIdMismatch);
         }
@@ -398,9 +401,6 @@ impl<P: CryptoProvider> Group<P> {
         if let Some(ref up) = commit.path {
             validate_extensions(&up.leaf_node.extensions, ExtensionSite::LeafNode)?;
             check_leaf_capabilities(self.suite, &up.leaf_node)?;
-            if !is_external {
-                check_leaf_supports_context(&self.group_context.extensions, &up.leaf_node)?;
-            }
             check_leaf_supports_context(&applied.new_extensions, &up.leaf_node)?;
             new_tree.merge_update_path::<P>(
                 self.suite,

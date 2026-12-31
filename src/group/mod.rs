@@ -492,11 +492,17 @@ impl<P: CryptoProvider> Group<P> {
     pub fn tree_hash(&self) -> &[u8] {
         &self.group_context.tree_hash
     }
-    pub fn epoch_authenticator(&self) -> &[u8] {
-        self.epoch_secrets.epoch_authenticator.as_slice()
+    pub fn epoch_authenticator(&self) -> Result<&[u8]> {
+        if self.evicted {
+            return Err(Error::GroupEvicted);
+        }
+        Ok(self.epoch_secrets.epoch_authenticator.as_slice())
     }
-    pub fn resumption_psk(&self) -> SecretBytes {
-        self.epoch_secrets.resumption_psk.clone()
+    pub fn resumption_psk(&self) -> Result<SecretBytes> {
+        if self.evicted {
+            return Err(Error::GroupEvicted);
+        }
+        Ok(self.epoch_secrets.resumption_psk.clone())
     }
     pub fn pending_proposals(&self) -> &[PendingProposal] {
         &self.queue.pending

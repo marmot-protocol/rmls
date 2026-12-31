@@ -225,7 +225,7 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
 
     let (own_leaf, suspended, evicted, allow_new_member_proposals, limits, max_past_epochs) =
         meta.ok_or(Error::InvalidSnapshot)?;
-    if suspended != suspended_reinit.is_some() {
+    if suspended != suspended_reinit.is_some() || (evicted && suspended) {
         return Err(Error::InvalidSnapshot);
     }
     let group_context = group_context.ok_or(Error::InvalidSnapshot)?;
@@ -266,7 +266,9 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
     let private_keys = private_keys.ok_or(Error::InvalidSnapshot)?;
     let own_node = tree_math::leaf_to_node(own_leaf)?;
     if evicted {
-        if !private_keys.keys.is_empty() {
+        if !private_keys.keys.is_empty()
+            || !sig_seed.as_array().iter().all(|&b| b == 0)
+        {
             return Err(Error::InvalidSnapshot);
         }
     } else {
@@ -300,6 +302,20 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
     }
 
     let epoch_secrets = epoch_secrets.ok_or(Error::InvalidSnapshot)?;
+    if evicted {
+        let all_zero = |s: &SecretBytes| s.as_slice().iter().all(|&b| b == 0);
+        if !all_zero(&epoch_secrets.sender_data_secret)
+            || !all_zero(&epoch_secrets.exporter_secret)
+            || !all_zero(&epoch_secrets.epoch_authenticator)
+            || !all_zero(&epoch_secrets.external_secret)
+            || !all_zero(&epoch_secrets.confirmation_key)
+            || !all_zero(&epoch_secrets.membership_key)
+            || !all_zero(&epoch_secrets.resumption_psk)
+            || !all_zero(&epoch_secrets.init_secret)
+        {
+            return Err(Error::InvalidSnapshot);
+        }
+    }
     let secret_tree = decode_secret_tree(
         suite,
         secret_tree_raw.ok_or(Error::InvalidSnapshot)?,
@@ -447,6 +463,15 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
             secret_tree: st,
             resumption_psk: SecretBytes::from_slice(rpsk),
         });
+    }
+
+    if evicted
+        && (!queue.pending.is_empty()
+            || queue.own_self_remove.is_some()
+            || !queue.pending_update_keys.is_empty()
+            || !past_epochs.is_empty())
+    {
+        return Err(Error::InvalidSnapshot);
     }
 
     Ok(SnapshotData {

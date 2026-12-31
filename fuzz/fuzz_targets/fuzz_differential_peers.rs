@@ -113,7 +113,7 @@ fn assert_converged(a: &Group<ActiveProvider>, b: &MlsGroup, bp: &OmlsProvider) 
         a.tree_hash(),
         b.public_group().group_context().tree_hash()
     );
-    assert_eq!(a.epoch_authenticator(), b.epoch_authenticator().as_slice());
+    assert_eq!(a.epoch_authenticator().unwrap(), b.epoch_authenticator().as_slice());
     let ea = a.export_secret(b"fuzz", b"ctx", 32).unwrap();
     let eb = b.export_secret(bp.crypto(), "fuzz", b"ctx", 32).unwrap();
     assert_eq!(ea.as_slice(), eb.as_slice());

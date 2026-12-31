@@ -164,6 +164,7 @@ pub(crate) fn select_and_apply_commit_proposals<P: CryptoProvider>(
     // Track active tree keys (excluding removed leaves) + inline Adds for duplicate-Add filtering
     let mut active_eks: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut active_sks: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut active_init_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
     for (idx, maybe_node) in tree.nodes().iter().enumerate() {
         match maybe_node.as_deref() {
             Some(Node::Leaf(l)) => {
@@ -183,6 +184,7 @@ pub(crate) fn select_and_apply_commit_proposals<P: CryptoProvider>(
         if let Proposal::Add(kp) = p {
             active_eks.insert(kp.leaf_node.encryption_key.clone());
             active_sks.insert(kp.leaf_node.signature_key.clone());
+            active_init_keys.insert(kp.init_key.clone());
         }
     }
 
@@ -266,11 +268,15 @@ pub(crate) fn select_and_apply_commit_proposals<P: CryptoProvider>(
                     }
                 }
                 (Proposal::Add(kp), _) => {
-                    let dup_ek = active_eks.contains(&kp.leaf_node.encryption_key);
+                    let dup_ek = active_eks.contains(&kp.leaf_node.encryption_key)
+                        || active_init_keys.contains(&kp.leaf_node.encryption_key);
                     let dup_sk = active_sks.contains(&kp.leaf_node.signature_key);
-                    if !dup_ek && !dup_sk {
+                    let dup_ik = active_init_keys.contains(&kp.init_key)
+                        || active_eks.contains(&kp.init_key);
+                    if !dup_ek && !dup_sk && !dup_ik {
                         active_eks.insert(kp.leaf_node.encryption_key.clone());
                         active_sks.insert(kp.leaf_node.signature_key.clone());
+                        active_init_keys.insert(kp.init_key.clone());
                         include = true;
                     }
                 }

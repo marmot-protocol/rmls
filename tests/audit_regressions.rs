@@ -132,7 +132,7 @@ fn make_two_member_group<P: CryptoProvider>(
     )
     .expect("bob join");
 
-    assert_eq!(alice.epoch_authenticator(), bob.epoch_authenticator());
+    assert_eq!(alice.epoch_authenticator().unwrap(), bob.epoch_authenticator().unwrap());
     assert_eq!(alice.tree_hash(), bob.tree_hash());
     (alice, bob)
 }
@@ -822,13 +822,13 @@ fn test_256kib_stack_all_suites<P: CryptoProvider>() {
                     };
                     peer.merge_staged_commit(*st).unwrap();
                 }
-                assert_eq!(alice.epoch_authenticator(), carol.epoch_authenticator());
-                assert_eq!(bob.epoch_authenticator(), carol.epoch_authenticator());
+                assert_eq!(alice.epoch_authenticator().unwrap(), carol.epoch_authenticator().unwrap());
+                assert_eq!(bob.epoch_authenticator().unwrap(), carol.epoch_authenticator().unwrap());
 
                 // Snapshot roundtrip on 256 KiB stack
                 let snap = carol.snapshot(&mac_key).unwrap();
                 let restored = Group::<P>::restore(&snap, &mac_key, Some(carol.group_id()), 0, 0).unwrap();
-                assert_eq!(restored.epoch_authenticator(), carol.epoch_authenticator());
+                assert_eq!(restored.epoch_authenticator().unwrap(), carol.epoch_authenticator().unwrap());
 
                 // ReInit -> 0x0020 successor group
                 let reinit = Proposal::ReInit(ReInitProposal {
@@ -866,6 +866,17 @@ fn test_256kib_stack_all_suites<P: CryptoProvider>() {
                     &mut rng,
                 )
                 .unwrap();
+                let (carol_kp2, _) = Group::<P>::create_key_package(
+                    CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44,
+                    Credential::Basic(b"carol".to_vec()),
+                    &bob_new_seed.map(|b| b ^ 0x55),
+                    full_caps(CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44),
+                    default_lifetime(),
+                    vec![],
+                    vec![],
+                    &mut rng,
+                )
+                .unwrap();
                 let (alice2, w2) = Group::<P>::create_resumption_group(
                     &alice,
                     ResumptionPskUsage::Reinit,
@@ -877,32 +888,23 @@ fn test_256kib_stack_all_suites<P: CryptoProvider>() {
                     full_caps(CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44),
                     default_lifetime(),
                     vec![],
-                    vec![bob_kp2.clone()],
+                    vec![bob_kp2.clone(), carol_kp2],
                     Some(2000),
                     GroupConfig::default(),
                     &mut rng,
                 )
                 .unwrap();
-                let rpsk = bob.resumption_psk();
-                let bob2 = Group::<P>::join_from_welcome(
+                let bob2 = Group::<P>::join_reinit_from_welcome(
+                    &bob,
                     &w2,
                     &bob_kp2,
                     &bob_sec2,
                     None,
+                    Some(2000),
                     GroupConfig::default(),
-                    &|pid| match &pid.psk {
-                        Psk::Resumption {
-                            usage: ResumptionPskUsage::Reinit,
-                            psk_group_id,
-                            psk_epoch,
-                        } if psk_group_id == bob.group_id() && *psk_epoch == bob.epoch() => {
-                            Some(rpsk.clone())
-                        }
-                        _ => None,
-                    },
                 )
                 .unwrap();
-                assert_eq!(alice2.epoch_authenticator(), bob2.epoch_authenticator());
+                assert_eq!(alice2.epoch_authenticator().unwrap(), bob2.epoch_authenticator().unwrap());
             })
             .expect("spawn 256 KiB stack thread");
         handle
@@ -1515,7 +1517,7 @@ fn test_phase5_audit_regressions<P: CryptoProvider>() {
             bob.process_message(&upd_commit_wire, Some(2000), &|_| None).unwrap()
         else { panic!("expected staged commit") };
         bob.merge_staged_commit(*bst_upd).unwrap();
-        assert_eq!(alice.epoch_authenticator(), bob.epoch_authenticator());
+        assert_eq!(alice.epoch_authenticator().unwrap(), bob.epoch_authenticator().unwrap());
         // Verify Bob can follow a subsequent Alice commit (decrypting with his updated leaf key!)
         let st_follow = alice.create_commit(vec![], false, vec![], false, Some(2000), &|_| None, &mut rng).unwrap();
         let follow_wire = st_follow.commit_message.clone().unwrap();
@@ -1524,7 +1526,7 @@ fn test_phase5_audit_regressions<P: CryptoProvider>() {
             bob.process_message(&follow_wire, Some(2000), &|_| None).unwrap()
         else { panic!("expected staged commit") };
         bob.merge_staged_commit(*bf).unwrap();
-        assert_eq!(alice.epoch_authenticator(), bob.epoch_authenticator());
+        assert_eq!(alice.epoch_authenticator().unwrap(), bob.epoch_authenticator().unwrap());
 
         // 6. [H6] Unauthenticated NewMemberProposal with invalid KP rejected BEFORE queuing!
         {
@@ -1881,7 +1883,7 @@ fn test_phase5_audit_regressions<P: CryptoProvider>() {
             a_c.merge_staged_commit(st_u).unwrap();
             let ProcessedMessage::StagedCommit(bu) = b_c.process_message(&uw, Some(2000), &|_| None).unwrap() else { panic!() };
             b_c.merge_staged_commit(*bu).unwrap();
-            assert_eq!(a_c.epoch_authenticator(), b_c.epoch_authenticator());
+            assert_eq!(a_c.epoch_authenticator().unwrap(), b_c.epoch_authenticator().unwrap());
 
             // M-3: Member without AppEphemeral (9) capability rejects AppEphemeral commit
             let mut no_ext_caps = Capabilities::default_for_suite(suite);
@@ -2082,7 +2084,7 @@ fn test_milestone1_rfc_and_draft11_regressions<P: CryptoProvider>() {
             let ProcessedMessage::StagedCommit(bs) = b.process_message(&cw, Some(2000), &|_| None).unwrap() else { panic!() };
             b.merge_staged_commit(*bs).unwrap();
             let b_br = Group::<P>::join_branch_from_welcome(&b, &w_br, &bkp, &bks, None, Some(2000), GroupConfig::default()).unwrap();
-            assert_eq!(a_br.epoch_authenticator(), b_br.epoch_authenticator());
+            assert_eq!(a_br.epoch_authenticator().unwrap(), b_br.epoch_authenticator().unwrap());
         }
 
         // 8. [PoC M10] ExternalCommit supports draft-11 AppDataUpdate, AppEphemeral & pending SelfRemove refs!
@@ -2122,7 +2124,7 @@ fn test_milestone1_rfc_and_draft11_regressions<P: CryptoProvider>() {
             assert_eq!(st.ephemerals, vec![(0xff01, vec![42])]);
             assert_eq!(st.removed_leaves, vec![1]);
             a.merge_staged_commit(*st).unwrap();
-            assert_eq!(a.epoch_authenticator(), dave.epoch_authenticator());
+            assert_eq!(a.epoch_authenticator().unwrap(), dave.epoch_authenticator().unwrap());
         }
 
         // 9. [PoC LOW evicted] Merging a self_removed commit transitions to terminal Evicted state!
@@ -2196,7 +2198,7 @@ fn test_milestone1_rfc_and_draft11_regressions<P: CryptoProvider>() {
                 b2.process_message_with_processor(&cw2, Some(2000), Some(&proc_fn), &|_| None).unwrap()
             else { panic!() };
             b2.merge_staged_commit(*bst2).unwrap();
-            assert_eq!(a2.epoch_authenticator(), b2.epoch_authenticator());
+            assert_eq!(a2.epoch_authenticator().unwrap(), b2.epoch_authenticator().unwrap());
             let dict = rmls::extensions::decode_dictionary(
                 rmls::extensions::find_extension(&a2.group_context().extensions, Extension::APP_DATA_DICTIONARY).unwrap(),
                 rmls::extensions::ExtensionSite::GroupContext,
@@ -2278,7 +2280,7 @@ fn test_milestone2_snapshot_v2_crash_recovery_and_hygiene<P: CryptoProvider>() {
             let mut a2 = Group::<P>::restore_verified_with_aad(&a_snap, &mac_key, aad, None, 0, 0).unwrap();
             let st_a2 = rmls::group::StagedCommit::<P>::import(&a_staged_blob, &mac_key, aad, 0).unwrap();
             a2.merge_staged_commit(st_a2).unwrap();
-            assert_eq!(a2.epoch_authenticator(), b2.epoch_authenticator());
+            assert_eq!(a2.epoch_authenticator().unwrap(), b2.epoch_authenticator().unwrap());
         }
 
         // 2. [PoC M4] ExternalCommit resync preserves monotonic revision floor
@@ -2314,7 +2316,7 @@ fn test_milestone2_snapshot_v2_crash_recovery_and_hygiene<P: CryptoProvider>() {
             assert_eq!(b2_restored.revision(), floor + 1);
             let ProcessedMessage::StagedCommit(st) = a.process_message(&ext_w, Some(2000), &|_| None).unwrap() else { panic!() };
             a.merge_staged_commit(*st).unwrap();
-            assert_eq!(a.epoch_authenticator(), b2_restored.epoch_authenticator());
+            assert_eq!(a.epoch_authenticator().unwrap(), b2_restored.epoch_authenticator().unwrap());
         }
 
         // 3. Tag 0x0000 rejected in optional TLVs, unknown_optional_tlvs cleared on epoch advance,
@@ -2367,7 +2369,7 @@ fn test_milestone2_snapshot_v2_crash_recovery_and_hygiene<P: CryptoProvider>() {
             a.merge_staged_commit(st).unwrap();
             let ProcessedMessage::StagedCommit(bst) = b.process_message(&cw, Some(2000), &|_| None).unwrap() else { panic!() };
             b.merge_staged_commit(*bst).unwrap();
-            assert_eq!(a.epoch_authenticator(), b.epoch_authenticator());
+            assert_eq!(a.epoch_authenticator().unwrap(), b.epoch_authenticator().unwrap());
             let snap_post = b.snapshot(&mac_key).unwrap();
             let d_post = decode_snapshot::<P>(&snap_post, &mac_key, None, 0).unwrap();
             assert!(d_post.queue.pending_update_keys.is_empty());
@@ -2555,7 +2557,8 @@ fn test_signoff_polish_regressions<P: CryptoProvider>() {
         b.merge_staged_commit(*bst).unwrap();
         assert!(b.is_evicted());
         assert_eq!(b.export_secret(b"k", b"", 32).err(), Some(Error::GroupEvicted));
-        assert!(b.resumption_psk().as_slice().iter().all(|&x| x == 0));
+        assert_eq!(b.resumption_psk().err(), Some(Error::GroupEvicted));
+        assert_eq!(b.epoch_authenticator().err(), Some(Error::GroupEvicted));
         let floor = b.revision();
 
         let mut sb2 = [0u8; 32];

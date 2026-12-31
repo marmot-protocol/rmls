@@ -486,24 +486,17 @@ fn scenario_reinit_cross_suite() {
         &mut rng,
     )
     .unwrap();
-    let rpsk = b.resumption_psk();
-    let mut b2 = rmls::group::Group::<LibcruxPqProvider>::join_from_welcome(
+    let mut b2 = rmls::group::Group::<LibcruxPqProvider>::join_reinit_from_welcome(
+        &b,
         &w2,
         &b_kp2,
         &b_sec2,
         None,
+        None,
         rmls::group::GroupConfig::default(),
-        &|pid| match &pid.psk {
-            rmls::types::Psk::Resumption {
-                usage: rmls::types::ResumptionPskUsage::Reinit,
-                psk_group_id,
-                psk_epoch,
-            } if psk_group_id == b.group_id() && *psk_epoch == b.epoch() => Some(rpsk.clone()),
-            _ => None,
-        },
     )
     .unwrap();
-    assert_eq!(a2.epoch_authenticator(), b2.epoch_authenticator());
+    assert_eq!(a2.epoch_authenticator().unwrap(), b2.epoch_authenticator().unwrap());
     let ct = a2
         .create_application_message(b"hello-pq-after-reinit", vec![], &mut rng)
         .unwrap();
@@ -1068,7 +1061,7 @@ fn scenario_draft11_external_commit(suite: u16) {
         panic!("expected commit");
     };
     assert!(b_st.self_removed());
-    assert_eq!(alice.epoch_authenticator(), carol.epoch_authenticator());
+    assert_eq!(alice.epoch_authenticator().unwrap(), carol.epoch_authenticator().unwrap());
     assert_eq!(alice.tree_hash(), carol.tree_hash());
     println!("PASS draft-11 ExternalCommit (AppDataUpdate+AppEphemeral+SelfRemove) suite={suite:#06x}");
 }
@@ -1182,7 +1175,7 @@ fn scenario_branch_and_reinit_cross_peer() {
         rmls::group::GroupConfig::default(),
     )
     .expect("join Branch using past-epoch resumption PSK");
-    assert_eq!(br_a.epoch_authenticator(), br_b.epoch_authenticator());
+    assert_eq!(br_a.epoch_authenticator().unwrap(), br_b.epoch_authenticator().unwrap());
     let ct = br_a
         .create_application_message(b"branch-pq-msg", vec![], &mut rng)
         .unwrap();

@@ -3,7 +3,7 @@
 //! so a process crash between `create_commit`/`process_message` and `merge_staged_commit`
 //! NEVER strands the member or triggers `GenerationAlreadyConsumed` on replay.
 
-use crate::codec::{Decode, Encode, Reader, SecretWriter};
+use crate::codec::{Decode, Encode, Reader, SecretWriter, Writer};
 use crate::crypto::CryptoProvider;
 use crate::group::{Group, LeafChange, StagedCommit};
 use crate::proposals::ReInitProposal;
@@ -17,13 +17,56 @@ use super::{
 };
 
 pub const STAGED_MAGIC: &[u8; 4] = b"RMSC";
+const STAGED_NEXT_GROUP_DOMAIN: &[u8] = b"RMSC-NEXT-GROUP-V2";
+
+fn staged_next_group_aad(
+    base_own_leaf: u32,
+    base_group_id: &[u8],
+    base_epoch: u64,
+    base_tree_hash: &[u8],
+    base_interim_transcript_hash: &[u8],
+    outer_aad: &[u8],
+) -> Result<Vec<u8>> {
+    let mut w = Writer::with_capacity(
+        STAGED_NEXT_GROUP_DOMAIN.len()
+            + 4
+            + 4
+            + base_group_id.len()
+            + 8
+            + 4
+            + base_tree_hash.len()
+            + 4
+            + base_interim_transcript_hash.len()
+            + 8
+            + outer_aad.len(),
+    );
+    w.write_bytes(STAGED_NEXT_GROUP_DOMAIN);
+    w.write_u32(base_own_leaf);
+    w.write_opaque(base_group_id)?;
+    w.write_u64(base_epoch);
+    w.write_opaque(base_tree_hash)?;
+    w.write_opaque(base_interim_transcript_hash)?;
+    w.write_u64(outer_aad.len() as u64);
+    w.write_bytes(outer_aad);
+    Ok(w.into_bytes())
+}
 
 impl<P: CryptoProvider> StagedCommit<P> {
     /// Serialize this `StagedCommit` into a MAC-authenticated blob bound to `storage_mac_key`
     /// and caller-supplied `aad` so it can be persisted crash-safely before `merge_staged_commit`.
     pub fn export(&self, storage_mac_key: &[u8; 32], aad: &[u8]) -> Result<Vec<u8>> {
+        let inner_aad = staged_next_group_aad(
+            self.base_own_leaf,
+            &self.base_group_id,
+            self.base_epoch,
+            &self.base_tree_hash,
+            &self.base_interim_transcript_hash,
+            aad,
+        )?;
         let next_snap: Option<SecretBytes> = match &self.next_group {
-            Some(g) => Some(SecretBytes::new(g.snapshot_with_aad(storage_mac_key, aad)?)),
+            Some(g) => Some(SecretBytes::new(
+                g.snapshot_with_aad(storage_mac_key, &inner_aad)?,
+            )),
             None => None,
         };
         let mut sw = SecretWriter::with_capacity(
@@ -167,12 +210,20 @@ impl<P: CryptoProvider> StagedCommit<P> {
         let base_epoch = r.read_u64()?;
         let base_tree_hash = r.read_opaque()?;
         let base_interim_transcript_hash = r.read_opaque()?;
+        let inner_aad = staged_next_group_aad(
+            base_own_leaf,
+            &base_group_id,
+            base_epoch,
+            &base_tree_hash,
+            &base_interim_transcript_hash,
+            aad,
+        )?;
         let next_group = r.read_option(|sr| {
             let snap_bytes = sr.read_opaque_slice_bounded(MAX_SNAPSHOT_BYTES)?;
             let d = decode_snapshot_with_aad::<P>(
                 snap_bytes,
                 storage_mac_key,
-                aad,
+                &inner_aad,
                 Some(&base_group_id),
                 0,
             )?;

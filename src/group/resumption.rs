@@ -1,6 +1,6 @@
 //! RFC 9420 §12.1.5 / §12.4.3.3 `ReInit`/`Branch` resumption helpers and §12.1.8.1 external proposals.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use rand_core::CryptoRng;
 
 use crate::codec::Encode;
@@ -30,6 +30,41 @@ fn credential_in_parent(
         Some(m) => parent_list.iter().any(|p| m(p, cred)),
         None => parent_set.contains(cred),
     }
+}
+
+/// RFC 9420 §11.2 / §12.4.3.1: every member of the re-initialized group MUST be retained
+/// in the successor (respecting credential multiplicities).
+fn all_parents_present(
+    parents: &[&Credential],
+    successors: &[&Credential],
+    matcher: Option<&CredentialMatcher<'_>>,
+) -> bool {
+    if let Some(m) = matcher {
+        let mut used = vec![false; successors.len()];
+        return parents.iter().all(|p| {
+            if let Some(pos) = successors
+                .iter()
+                .enumerate()
+                .position(|(i, c)| !used[i] && m(p, c))
+            {
+                used[pos] = true;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    let mut left: HashMap<&Credential, usize> = HashMap::new();
+    for c in successors {
+        *left.entry(c).or_default() += 1;
+    }
+    parents.iter().all(|p| match left.get_mut(p) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            true
+        }
+        _ => false,
+    })
 }
 
 impl<P: CryptoProvider> Group<P> {
@@ -128,6 +163,12 @@ impl<P: CryptoProvider> Group<P> {
                         return Err(Error::ReInitError);
                     }
                 }
+                let mut successors = Vec::with_capacity(1 + member_key_packages.len());
+                successors.push(&creator_credential);
+                successors.extend(member_key_packages.iter().map(|kp| &kp.leaf_node.credential));
+                if !all_parents_present(&parent_list, &successors, identity_matcher) {
+                    return Err(Error::ReInitError);
+                }
             }
             ResumptionPskUsage::Branch => {
                 predecessor.check_active()?;
@@ -148,6 +189,12 @@ impl<P: CryptoProvider> Group<P> {
                     ) {
                         return Err(Error::ReInitError);
                     }
+                }
+                let mut successors = Vec::with_capacity(1 + member_key_packages.len());
+                successors.push(&creator_credential);
+                successors.extend(member_key_packages.iter().map(|kp| &kp.leaf_node.credential));
+                if !all_parents_present(&parent_list, &successors, identity_matcher) {
+                    return Err(Error::ReInitError);
                 }
             }
         }
@@ -175,7 +222,7 @@ impl<P: CryptoProvider> Group<P> {
             },
             psk_nonce,
         };
-        let rpsk = predecessor.resumption_psk();
+        let rpsk = predecessor.resumption_psk()?;
         let mut proposals: Vec<Proposal> = member_key_packages
             .into_iter()
             .map(|kp| Proposal::Add(Box::new(kp)))
@@ -246,7 +293,7 @@ impl<P: CryptoProvider> Group<P> {
             .suspended_reinit
             .as_ref()
             .ok_or(Error::ReInitError)?;
-        let rpsk = predecessor.resumption_psk();
+        let rpsk = predecessor.resumption_psk()?;
         let (g, psks) = Self::join_from_welcome_inner(
             welcome_bytes,
             kp,
@@ -293,6 +340,10 @@ impl<P: CryptoProvider> Group<P> {
                 return Err(Error::ReInitError);
             }
         }
+        let successors: Vec<&Credential> = g.members().map(|(_, l)| &l.credential).collect();
+        if !all_parents_present(&parent_list, &successors, identity_matcher) {
+            return Err(Error::ReInitError);
+        }
         Ok(g)
     }
 
@@ -334,7 +385,7 @@ impl<P: CryptoProvider> Group<P> {
         identity_matcher: Option<&CredentialMatcher<'_>>,
     ) -> Result<Self> {
         predecessor.check_active()?;
-        let rpsk = predecessor.resumption_psk();
+        let rpsk = predecessor.resumption_psk()?;
         let (g, psks) = Self::join_from_welcome_inner(
             welcome_bytes,
             kp,
@@ -401,6 +452,10 @@ impl<P: CryptoProvider> Group<P> {
             if !credential_in_parent(&leaf.credential, &parent_set, &parent_list, identity_matcher) {
                 return Err(Error::ReInitError);
             }
+        }
+        let successors: Vec<&Credential> = g.members().map(|(_, l)| &l.credential).collect();
+        if !all_parents_present(&parent_list, &successors, identity_matcher) {
+            return Err(Error::ReInitError);
         }
         Ok(g)
     }

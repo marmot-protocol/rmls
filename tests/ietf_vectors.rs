@@ -697,13 +697,13 @@ fn run_all_460_vectors<P: CryptoProvider>() {
             .unwrap_or_else(|e| panic!("{file}[{vi}] join_from_welcome failed: {e:?}"));
 
             assert_eq!(
-                group.epoch_authenticator(),
+                group.epoch_authenticator().unwrap(),
                 unhex(v["initial_epoch_authenticator"].as_str().unwrap()).as_slice(),
                 "{file}[{vi}] initial_epoch_authenticator mismatch"
             );
             resumptions.insert(
                 (group.group_id().to_vec(), group.epoch()),
-                group.resumption_psk(),
+                group.resumption_psk().unwrap(),
             );
 
             for (ei, ep) in v["epochs"].as_array().unwrap().iter().enumerate() {
@@ -729,13 +729,13 @@ fn run_all_460_vectors<P: CryptoProvider>() {
                 };
                 group.merge_staged_commit(*staged).unwrap();
                 assert_eq!(
-                    group.epoch_authenticator(),
+                    group.epoch_authenticator().unwrap(),
                     unhex(ep["epoch_authenticator"].as_str().unwrap()).as_slice(),
                     "{file}[{vi}] ep {ei} epoch_authenticator mismatch"
                 );
                 resumptions.insert(
                     (group.group_id().to_vec(), group.epoch()),
-                    group.resumption_psk(),
+                    group.resumption_psk().unwrap(),
                 );
             }
             total += 1;

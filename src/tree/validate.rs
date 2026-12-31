@@ -91,8 +91,17 @@ impl RatchetTree {
                     if !tree_math::is_leaf(idx_u32) {
                         return Err(Error::InvalidLeafNode);
                     }
+                    crate::extensions::validate_extensions(
+                        &leaf.extensions,
+                        crate::extensions::ExtensionSite::LeafNode,
+                    )?;
                     hpke::validate_public_key::<P>(suite, &leaf.encryption_key)?;
                     P::validate_sig_key(suite, &leaf.signature_key)?;
+                    if let LeafNodeSource::KeyPackage(lt) = leaf.leaf_node_source
+                        && lt.not_after <= lt.not_before
+                    {
+                        return Err(Error::ExpiredLifetime);
+                    }
                     if let LeafNodeSource::Commit(ref ph) = leaf.leaf_node_source
                         && !ph.is_empty()
                         && ph.len() != suite.hash_len()

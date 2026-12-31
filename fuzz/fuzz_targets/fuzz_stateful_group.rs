@@ -627,7 +627,7 @@ fuzz_target!(|data: &[u8]| {
                     GroupConfig::default(),
                 )
                 .expect("join branch");
-                assert_eq!(b0.epoch_authenticator(), b1.epoch_authenticator());
+                assert_eq!(b0.epoch_authenticator().unwrap(), b1.epoch_authenticator().unwrap());
             }
             11 if members.len() >= 2 && members.len() <= 3 => {
                 // Full ReInit transition (potentially rotating cipher suite!)
@@ -743,8 +743,8 @@ fuzz_target!(|data: &[u8]| {
                 )
                 .expect("restore_verified must succeed");
                 assert_eq!(
-                    restored.epoch_authenticator(),
-                    members[idx].2.epoch_authenticator()
+                    restored.epoch_authenticator().unwrap(),
+                    members[idx].2.epoch_authenticator().unwrap()
                 );
                 members[idx].2 = restored;
             }
@@ -753,11 +753,11 @@ fuzz_target!(|data: &[u8]| {
         // Verify convergence across all live members after every step!
         let ref_ep = members[0].2.epoch();
         let ref_th = members[0].2.tree_hash().to_vec();
-        let ref_ea = members[0].2.epoch_authenticator().to_vec();
+        let ref_ea = members[0].2.epoch_authenticator().unwrap().to_vec();
         for m in members.iter().skip(1) {
             assert_eq!(m.2.epoch(), ref_ep);
             assert_eq!(m.2.tree_hash(), ref_th.as_slice());
-            assert_eq!(m.2.epoch_authenticator(), ref_ea.as_slice());
+            assert_eq!(m.2.epoch_authenticator().unwrap(), ref_ea.as_slice());
         }
     }
 });

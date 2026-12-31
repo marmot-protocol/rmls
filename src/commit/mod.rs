@@ -6,6 +6,8 @@ pub use welcome::{
     parse_external_senders, process_welcome, validate_key_package,
 };
 
+use std::collections::BTreeSet;
+
 use crate::codec::Encode;
 use crate::crypto::{CryptoProvider, ct_eq, verify_with_label};
 use crate::extensions::{
@@ -59,7 +61,7 @@ pub fn validate_incoming_proposal<P: CryptoProvider>(
                     return Err(Error::InvalidProposal);
                 }
             }
-            Proposal::PreSharedKey(pid) => validate_psk_id(suite, gc.epoch, pid)?,
+            Proposal::PreSharedKey(pid) => validate_psk_id(suite, &gc.group_id, gc.epoch, false, pid)?,
             Proposal::GroupContextExtensions(exts) => {
                 validate_gce_preserves_dictionary(&gc.extensions, exts)?;
             }
@@ -69,7 +71,11 @@ pub fn validate_incoming_proposal<P: CryptoProvider>(
             Proposal::AppEphemeral { .. } => {
                 check_all_members_support_proposal(tree, None, PROP_APP_EPHEMERAL)?;
             }
-            Proposal::ReInit(_) => {}
+            Proposal::ReInit(r) => {
+                if r.group_id == gc.group_id {
+                    return Err(Error::ReInitError);
+                }
+            }
             Proposal::Update(_) | Proposal::SelfRemove | Proposal::ExternalInit(_) => {
                 return Err(Error::InvalidSender);
             }
@@ -85,7 +91,7 @@ pub fn validate_incoming_proposal<P: CryptoProvider>(
                     return Err(Error::InvalidProposal);
                 }
             }
-            Proposal::PreSharedKey(pid) => validate_psk_id(suite, gc.epoch, pid)?,
+            Proposal::PreSharedKey(pid) => validate_psk_id(suite, &gc.group_id, gc.epoch, false, pid)?,
             Proposal::SelfRemove => {
                 if wire_format != WireFormat::PublicMessage {
                     return Err(Error::InvalidProposal);
@@ -102,7 +108,11 @@ pub fn validate_incoming_proposal<P: CryptoProvider>(
                 check_all_members_support_proposal(tree, None, PROP_APP_EPHEMERAL)?;
             }
             Proposal::ExternalInit(_) => return Err(Error::InvalidProposal),
-            Proposal::ReInit(_) => {}
+            Proposal::ReInit(r) => {
+                if r.group_id == gc.group_id {
+                    return Err(Error::ReInitError);
+                }
+            }
         },
         Sender::NewMemberCommit => return Err(Error::InvalidSender),
     }
@@ -197,16 +207,33 @@ pub fn validate_update_leaf<P: CryptoProvider>(
     verify_with_label::<P>(suite, &leaf.signature_key, b"LeafNodeTBS", &tbs, &leaf.signature)
 }
 
-/// Validate PSK nonce length & resumption usage (RFC 9420 §8.4 / §12.1.4).
-pub fn validate_psk_id(suite: CipherSuite, current_epoch: u64, pid: &PreSharedKeyId) -> Result<()> {
+/// Validate PSK nonce length & resumption usage (RFC 9420 §8.4 / §11.2 / §11.3 / §12.1.4).
+pub fn validate_psk_id(
+    suite: CipherSuite,
+    current_group_id: &[u8],
+    current_epoch: u64,
+    is_external_commit: bool,
+    pid: &PreSharedKeyId,
+) -> Result<()> {
     if pid.psk_nonce.len() != suite.hash_len() {
         return Err(Error::InvalidProposal);
     }
-    if let Psk::Resumption { usage, .. } = &pid.psk
-        && matches!(usage, ResumptionPskUsage::Reinit | ResumptionPskUsage::Branch)
-        && current_epoch != 0
+    if let Psk::Resumption {
+        usage,
+        psk_group_id,
+        ..
+    } = &pid.psk
     {
-        return Err(Error::InvalidProposal);
+        if psk_group_id.is_empty() {
+            return Err(Error::InvalidProposal);
+        }
+        if matches!(usage, ResumptionPskUsage::Reinit | ResumptionPskUsage::Branch)
+            && (current_epoch != 0
+                || is_external_commit
+                || psk_group_id.as_slice() == current_group_id)
+        {
+            return Err(Error::InvalidProposal);
+        }
     }
     Ok(())
 }
@@ -325,6 +352,7 @@ pub fn apply_commit_proposals<P: CryptoProvider>(
     let mut removes: Vec<u32> = Vec::new();
     let mut raw_adds: Vec<KeyPackage> = Vec::new();
     let mut psks: Vec<PreSharedKeyId> = Vec::new();
+    let mut resumption_init_count: usize = 0;
     let mut non_default_prop_types: Vec<u16> = Vec::new();
     let mut reinit: Option<ReInitProposal> = None;
     let mut external_init_kem: Option<Vec<u8>> = None;
@@ -342,6 +370,9 @@ pub fn apply_commit_proposals<P: CryptoProvider>(
             Proposal::ReInit(r) => {
                 if reinit.is_some() || proposals_or_refs.len() != 1 || is_external_commit {
                     return Err(Error::ConflictingProposals);
+                }
+                if r.group_id == current_gc.group_id {
+                    return Err(Error::ReInitError);
                 }
                 reinit = Some(r);
                 path_required = false;
@@ -408,9 +439,23 @@ pub fn apply_commit_proposals<P: CryptoProvider>(
                 raw_adds.push(*kp);
             }
             Proposal::PreSharedKey(pid) => {
-                validate_psk_id(suite, current_gc.epoch, &pid)?;
+                validate_psk_id(
+                    suite,
+                    &current_gc.group_id,
+                    current_gc.epoch,
+                    is_external_commit,
+                    &pid,
+                )?;
                 if psks.contains(&pid) {
                     return Err(Error::DuplicateProposal);
+                }
+                if let Psk::Resumption { usage, .. } = &pid.psk
+                    && matches!(usage, ResumptionPskUsage::Reinit | ResumptionPskUsage::Branch)
+                {
+                    resumption_init_count += 1;
+                    if resumption_init_count > 1 {
+                        return Err(Error::ConflictingProposals);
+                    }
                 }
                 psks.push(pid);
             }
@@ -432,18 +477,32 @@ pub fn apply_commit_proposals<P: CryptoProvider>(
         }
     }
 
-    // RFC 9420 §12.3: apply GroupContextExtensions FIRST so updated group context extensions
-    // are in effect when validating Update and Add proposals in the same Commit.
-    // Draft-11 §§4.7–4.8: apply AppDataUpdate proposals AFTER default proposals (GCE/Update/Remove/Add).
+    // RFC 9420 §12.3 & draft-11 §§4.7–4.8: apply GroupContextExtensions FIRST and then
+    // AppDataUpdate proposals to compute the resulting epoch's GroupContext.extensions before
+    // validating Update and Add leaves in the same Commit (supports single-commit capability/
+    // component relaxation!).
     let after_gce = gce.unwrap_or_else(|| current_gc.extensions.clone());
-    let mut gce_gc = current_gc.clone();
-    gce_gc.extensions = after_gce.clone();
+    let new_extensions =
+        apply_app_data_updates_with_processor(&after_gce, &app_updates, processor)?;
+    let mut next_gc_exts = current_gc.clone();
+    next_gc_exts.extensions = new_extensions.clone();
 
     for (leaf_idx, leaf, _) in &raw_updates {
-        validate_update_leaf::<P>(suite, &gce_gc, *leaf_idx, leaf)?;
+        validate_update_leaf::<P>(suite, &next_gc_exts, *leaf_idx, leaf)?;
     }
+    // RFC 9420 §10.1 / §12.2 (ValSem102): KeyPackage init_keys MUST be unique across all Adds
+    // in a Commit and distinct from every added leaf's encryption_key.
+    let mut add_init_keys: BTreeSet<&[u8]> = BTreeSet::new();
+    let mut add_leaf_eks: BTreeSet<&[u8]> = BTreeSet::new();
     for kp in &raw_adds {
-        validate_key_package::<P>(suite, kp, &after_gce, now_secs)?;
+        validate_key_package::<P>(suite, kp, &new_extensions, now_secs)?;
+        if !add_init_keys.insert(kp.init_key.as_slice()) {
+            return Err(Error::DuplicateKeyInTree);
+        }
+        add_leaf_eks.insert(kp.leaf_node.encryption_key.as_slice());
+    }
+    if add_init_keys.iter().any(|ik| add_leaf_eks.contains(ik)) {
+        return Err(Error::DuplicateKeyInTree);
     }
 
     let mut new_tree = current_tree.clone();
@@ -491,16 +550,6 @@ pub fn apply_commit_proposals<P: CryptoProvider>(
         let idx = new_tree.add_leaf(kp.leaf_node.clone())?;
         added_leaf_indices.push(idx);
         added_members.push((idx, kp));
-    }
-
-    // Draft-11 §§4.7–4.8: apply AppDataUpdate proposals after default proposals, then validate
-    // the full resulting tree capabilities against the final GroupContext extensions!
-    let new_extensions =
-        apply_app_data_updates_with_processor(&after_gce, &app_updates, processor)?;
-    for &idx in &added_leaf_indices {
-        if let Some(leaf) = new_tree.leaf(idx) {
-            check_leaf_supports_context(&new_extensions, leaf)?;
-        }
     }
 
     new_tree.check_unique_keys()?;

@@ -339,12 +339,20 @@ pub fn process_welcome<P: CryptoProvider>(
         if pid.psk_nonce.len() != suite.hash_len() || gs.psks[..i].contains(pid) {
             return Err(Error::InvalidWelcome);
         }
-        if let Psk::Resumption { usage, .. } = &pid.psk
-            && matches!(usage, ResumptionPskUsage::Reinit | ResumptionPskUsage::Branch)
+        if let Psk::Resumption {
+            usage,
+            psk_group_id,
+            ..
+        } = &pid.psk
         {
-            resumption_init_count += 1;
-            if resumption_init_count > 1 {
+            if psk_group_id.is_empty() {
                 return Err(Error::InvalidWelcome);
+            }
+            if matches!(usage, ResumptionPskUsage::Reinit | ResumptionPskUsage::Branch) {
+                resumption_init_count += 1;
+                if resumption_init_count > 1 {
+                    return Err(Error::InvalidWelcome);
+                }
             }
         }
         let val = psk_lookup(pid).ok_or(Error::MissingPsk)?;

@@ -124,7 +124,7 @@ fn run_pq_scale_test<P: CryptoProvider>(n_members: usize) {
     };
     alice.merge_staged_commit(*st).expect("merge ext");
     assert_eq!(alice.member_count(), n_members + 1);
-    assert_eq!(alice.epoch_authenticator(), bob.epoch_authenticator());
+    assert_eq!(alice.epoch_authenticator().unwrap(), bob.epoch_authenticator().unwrap());
 
     // Application message roundtrip at full scale
     let ct = alice
@@ -153,8 +153,8 @@ fn run_pq_scale_test<P: CryptoProvider>(n_members: usize) {
     let r_strict =
         Group::<P>::restore_verified(&snap, &mac_key, Some(alice.group_id()), alice.revision(), 0)
             .expect("strict restore at scale");
-    assert_eq!(r_fast.epoch_authenticator(), alice.epoch_authenticator());
-    assert_eq!(r_strict.epoch_authenticator(), alice.epoch_authenticator());
+    assert_eq!(r_fast.epoch_authenticator().unwrap(), alice.epoch_authenticator().unwrap());
+    assert_eq!(r_strict.epoch_authenticator().unwrap(), alice.epoch_authenticator().unwrap());
     assert_eq!(r_fast.member_count(), n_members + 1);
     assert_eq!(
         r_fast.export_ratchet_tree().unwrap(),
@@ -372,7 +372,7 @@ fn generic_mls_ergonomics_welcome_lifetime_reinit_branch_and_external_proposal()
         GroupConfig::default(),
     )
     .unwrap();
-    assert_eq!(a_br.epoch_authenticator(), b_br.epoch_authenticator());
+    assert_eq!(a_br.epoch_authenticator().unwrap(), b_br.epoch_authenticator().unwrap());
 
     // ReInit + join_reinit_from_welcome
     let reinit = Proposal::ReInit(ReInitProposal {
@@ -403,6 +403,17 @@ fn generic_mls_ergonomics_welcome_lifetime_reinit_branch_and_external_proposal()
         &mut rng,
     )
     .unwrap();
+    let (c_kp_ri, _) = Group::<RustCryptoProvider>::create_key_package(
+        suite,
+        Credential::Basic(b"carol".to_vec()),
+        &c_seed,
+        caps.clone(),
+        lt,
+        vec![],
+        vec![],
+        &mut rng,
+    )
+    .unwrap();
     let (a_ri, w_ri) = Group::<RustCryptoProvider>::create_resumption_group(
         &alice,
         ResumptionPskUsage::Reinit,
@@ -414,7 +425,7 @@ fn generic_mls_ergonomics_welcome_lifetime_reinit_branch_and_external_proposal()
         caps,
         lt,
         vec![],
-        vec![b_kp_ri.clone()],
+        vec![b_kp_ri.clone(), c_kp_ri],
         Some(1000),
         GroupConfig::default(),
         &mut rng,
@@ -430,5 +441,5 @@ fn generic_mls_ergonomics_welcome_lifetime_reinit_branch_and_external_proposal()
         GroupConfig::default(),
     )
     .unwrap();
-    assert_eq!(a_ri.epoch_authenticator(), b_ri.epoch_authenticator());
+    assert_eq!(a_ri.epoch_authenticator().unwrap(), b_ri.epoch_authenticator().unwrap());
 }

@@ -321,7 +321,7 @@ impl<P: CryptoProvider> InteropPeer for RmlsPeer<P> {
         GroupSnapshotState {
             epoch: g.epoch(),
             tree_hash: g.tree_hash().to_vec(),
-            epoch_authenticator: g.epoch_authenticator().to_vec(),
+            epoch_authenticator: g.epoch_authenticator().expect("auth").to_vec(),
             exported_secret: g
                 .export_secret(b"interop", b"ctx", 32)
                 .expect("export_secret")
