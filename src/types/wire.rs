@@ -279,6 +279,9 @@ impl Encode for GroupInfo {
 
 impl Decode for GroupInfo {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        if r.remaining() > crate::tree::MAX_TREE_WIRE_BYTES {
+            return Err(Error::LimitExceeded);
+        }
         let group_context = GroupContext::decode(r)?;
         // Permit up to MAX_TREE_WIRE_BYTES (64 MiB) so a 4,096-leaf PQ ratchet_tree extension
         // fits cleanly inside an in-band GroupInfo / Welcome (F-13).
@@ -457,13 +460,25 @@ pub struct GroupSecrets {
 }
 
 impl GroupSecrets {
-    /// Encode `GroupSecrets` into a zeroizing `SecretBytes` buffer (F-33).
+    /// Encode `GroupSecrets` into an exact-capacity zeroizing `SecretBytes` buffer
+    /// (zero secret-bearing heap reallocations, F-33).
     pub fn to_secret_bytes(&self) -> Result<SecretBytes> {
-        let mut sw = crate::codec::SecretWriter::with_capacity(
-            16 + self.joiner_secret.len()
-                + self.path_secret.as_ref().map_or(0, SecretBytes::len),
-        );
-        self.encode(sw.writer())?;
+        let mut psks_w = Writer::new();
+        psks_w.write_vec(&self.psks)?;
+        let psks_encoded = psks_w.into_bytes();
+        let exact_len = crate::codec::opaque_wire_len(self.joiner_secret.len())
+            + 1
+            + self
+                .path_secret
+                .as_ref()
+                .map_or(0, |ps| crate::codec::opaque_wire_len(ps.len()))
+            + psks_encoded.len();
+        let mut sw = crate::codec::SecretWriter::with_capacity(exact_len);
+        let w = sw.writer();
+        w.write_opaque(self.joiner_secret.as_slice())?;
+        w.write_option(&self.path_secret, |ps, w2| w2.write_opaque(ps.as_slice()))?;
+        w.write_bytes(&psks_encoded);
+        debug_assert_eq!(sw.len(), exact_len);
         Ok(sw.into_secret_bytes())
     }
 }
@@ -528,6 +543,9 @@ impl Encode for Welcome {
 
 impl Decode for Welcome {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        if r.remaining() > crate::tree::MAX_TREE_WIRE_BYTES {
+            return Err(Error::LimitExceeded);
+        }
         let cipher_suite = CipherSuite::decode(r)?;
         // Permit up to MAX_TREE_WIRE_BYTES (64 MiB) for large PQ batch Welcomes & in-band trees (F-13).
         let mut sec_sub = r.read_sub_reader_bounded(crate::tree::MAX_TREE_WIRE_BYTES)?;

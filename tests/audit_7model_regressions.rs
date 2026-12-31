@@ -2,7 +2,7 @@
 //! run across both `RustCryptoProvider` and `LibcruxPqProvider`.
 
 use rand_core::{Rng, TryCryptoRng, TryRng};
-use rmls::codec::{Encode, Writer};
+use rmls::codec::{Decode, Encode, Writer};
 use rmls::crypto::{CryptoProvider, RustCryptoProvider, sign_with_label};
 #[cfg(feature = "libcrux-pq")]
 use rmls::crypto::LibcruxPqProvider;
@@ -1399,4 +1399,476 @@ fn audit_7model_p2_code_rustcrypto() {
 #[test]
 fn audit_7model_p2_code_libcrux_pq() {
     run_p2_code_regressions::<LibcruxPqProvider>();
+}
+
+fn run_dual_recheck_regressions<P: CryptoProvider>() {
+    let suite = CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519;
+    let mut rng = DetRng(0xD5A7_1234_5678);
+    let no_psks = |_: &PreSharedKeyId| None;
+
+    // 1. F-09 (RFC 9420 §13.5): GREASE extension in LeafNode.extensions MUST appear in capabilities.extensions
+    {
+        let mut s = [0u8; 32];
+        rng.fill_bytes(&mut s);
+        let mut caps = full_caps(suite);
+        let grease_leaf_ext = vec![Extension {
+            extension_type: 0x0a0a,
+            extension_data: vec![1, 2, 3],
+        }];
+        assert_eq!(
+            Group::<P>::create_key_package(
+                suite,
+                Credential::Basic(b"grease-missing-cap".to_vec()),
+                &s,
+                caps.clone(),
+                default_lt(),
+                grease_leaf_ext.clone(),
+                vec![],
+                &mut rng,
+            )
+            .err(),
+            Some(Error::UnsupportedExtension(0x0a0a))
+        );
+        caps.extensions.push(0x0a0a);
+        assert!(
+            Group::<P>::create_key_package(
+                suite,
+                Credential::Basic(b"grease-with-cap".to_vec()),
+                &s,
+                caps,
+                default_lt(),
+                grease_leaf_ext,
+                vec![],
+                &mut rng,
+            )
+            .is_ok()
+        );
+    }
+
+    // 2. F-19: pending Remove(Bob) + unrelated bad pending GCE(0xff77) + inline AppDataUpdate
+    //    must succeed by admitting Remove(Bob) first and skipping the bad GCE!
+    {
+        let mut a_seed = [0u8; 32];
+        let mut b_seed = [0u8; 32];
+        let mut c_seed = [0u8; 32];
+        rng.fill_bytes(&mut a_seed);
+        rng.fill_bytes(&mut b_seed);
+        rng.fill_bytes(&mut c_seed);
+
+        let leaf_ac_dict = encode_dictionary(&[ComponentData {
+            component_id: COMP_APP_COMPONENTS,
+            data: encode_component_list(&[0x8001]).unwrap(),
+        }])
+        .unwrap();
+        let leaf_ac_exts = vec![Extension {
+            extension_type: Extension::APP_DATA_DICTIONARY,
+            extension_data: leaf_ac_dict,
+        }];
+        let caps_ac = full_caps(suite);
+        let caps_b = full_caps(suite); // Bob lacks 0x8001 in leaf APP_DATA_DICTIONARY
+
+        let init_dict = encode_dictionary(&[ComponentData {
+            component_id: COMP_APP_COMPONENTS,
+            data: encode_component_list(&[]).unwrap(),
+        }])
+        .unwrap();
+        let gc_exts = vec![Extension {
+            extension_type: Extension::APP_DATA_DICTIONARY,
+            extension_data: init_dict,
+        }];
+        let mut alice = Group::<P>::create(
+            suite,
+            b"f19-bad-gce".to_vec(),
+            Credential::Basic(b"alice".to_vec()),
+            &a_seed,
+            caps_ac.clone(),
+            default_lt(),
+            leaf_ac_exts.clone(),
+            gc_exts,
+            GroupConfig::default(),
+            &mut rng,
+        )
+        .unwrap();
+        let (kp_b, sec_b) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"bob".to_vec()),
+            &b_seed,
+            caps_b,
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        let (kp_c, sec_c) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"carol".to_vec()),
+            &c_seed,
+            caps_ac,
+            default_lt(),
+            leaf_ac_exts,
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        let st_add = alice
+            .create_commit(
+                vec![Proposal::Add(Box::new(kp_b.clone())), Proposal::Add(Box::new(kp_c.clone()))],
+                false,
+                vec![],
+                false,
+                Some(2000),
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        let welcome = st_add.welcome.clone().unwrap();
+        alice.merge_staged_commit(st_add).unwrap();
+        let _bob = Group::<P>::join_from_welcome(
+            &welcome,
+            &kp_b,
+            &sec_b,
+            None,
+            GroupConfig::default(),
+            &no_psks,
+        )
+        .unwrap();
+        let mut carol = Group::<P>::join_from_welcome(
+            &welcome,
+            &kp_c,
+            &sec_c,
+            None,
+            GroupConfig::default(),
+            &no_psks,
+        )
+        .unwrap();
+
+        // Carol queues Remove(Bob=1) AND a bad GCE(0xff77) that nobody supports
+        let (rm_wire, _) = carol
+            .send_proposal(Proposal::Remove(1), vec![], false, &mut rng)
+            .unwrap();
+        let mut bad_gce_exts = carol.group_context().extensions.clone();
+        bad_gce_exts.push(Extension {
+            extension_type: 0xff77,
+            extension_data: vec![9],
+        });
+        let bad_gce = Proposal::GroupContextExtensions(bad_gce_exts);
+        let (gce_wire, bad_gce_ref) = carol
+            .send_proposal(bad_gce, vec![], false, &mut rng)
+            .unwrap();
+        alice
+            .process_message(&rm_wire, Some(2000), &no_psks)
+            .unwrap();
+        alice
+            .process_message(&gce_wire, Some(2000), &no_psks)
+            .unwrap();
+
+        // Alice commits an inline AppDataUpdate requiring 0x8001 (which Bob lacks, so Remove(Bob)
+        // is required for the inline proposal to succeed!). Bad GCE must be skipped cleanly!
+        let inline_adu = Proposal::AppDataUpdate {
+            component_id: COMP_APP_COMPONENTS,
+            op: AppDataUpdateOp::Update(encode_component_list(&[0x8001]).unwrap()),
+        };
+        let st = alice
+            .create_commit(
+                vec![inline_adu],
+                true,
+                vec![],
+                false,
+                Some(2000),
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        assert!(
+            st.skipped_proposal_refs.contains(&bad_gce_ref),
+            "bad GCE must be skipped cleanly"
+        );
+        let commit_wire = st.commit_message.clone().unwrap();
+        alice.merge_staged_commit(st).unwrap();
+        let ProcessedMessage::StagedCommit(c_st) = carol
+            .process_message(&commit_wire, Some(2000), &no_psks)
+            .unwrap()
+        else {
+            panic!("expected commit");
+        };
+        carol.merge_staged_commit(*c_st).unwrap();
+        assert_eq!(alice.epoch_authenticator().unwrap(), carol.epoch_authenticator().unwrap());
+        assert_eq!(alice.member_count(), 2);
+    }
+
+    // 3. F-30: max_leaf_lifetime enforced across outbound Add, inline Add in Commit,
+    //    Welcome join, ExternalCommit join, and restored groups via set_max_leaf_lifetime
+    {
+        let short_lt = Lifetime {
+            not_before: 1000,
+            not_after: 1500, // span 500 <= 1000
+        };
+        let long_lt = Lifetime {
+            not_before: 1000,
+            not_after: 6000, // span 5000 > 1000
+        };
+        let mut a_seed = [0u8; 32];
+        let mut b_seed = [0u8; 32];
+        let mut c_seed = [0u8; 32];
+        rng.fill_bytes(&mut a_seed);
+        rng.fill_bytes(&mut b_seed);
+        rng.fill_bytes(&mut c_seed);
+
+        let mut alice = Group::<P>::create(
+            suite,
+            b"f30-span".to_vec(),
+            Credential::Basic(b"alice".to_vec()),
+            &a_seed,
+            full_caps(suite),
+            short_lt,
+            vec![],
+            vec![],
+            GroupConfig::default(), // Alice has no limit
+            &mut rng,
+        )
+        .unwrap();
+        let (kp_b, sec_b) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"bob".to_vec()),
+            &b_seed,
+            full_caps(suite),
+            short_lt,
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        let st_b = alice
+            .create_commit(
+                vec![Proposal::Add(Box::new(kp_b.clone()))],
+                false,
+                vec![],
+                false,
+                Some(1200),
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        let w_b = st_b.welcome.clone().unwrap();
+        alice.merge_staged_commit(st_b).unwrap();
+
+        let strict_cfg = GroupConfig {
+            max_leaf_lifetime: Some(1000),
+            ..Default::default()
+        };
+        let mut bob = Group::<P>::join_from_welcome(
+            &w_b,
+            &kp_b,
+            &sec_b,
+            None,
+            strict_cfg,
+            &no_psks,
+        )
+        .unwrap();
+
+        let (kp_long, sec_long) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"charlie-long".to_vec()),
+            &c_seed,
+            full_caps(suite),
+            long_lt,
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        // Outbound Add & Commit on strict Bob must reject kp_long
+        assert_eq!(
+            bob.send_proposal(Proposal::Add(Box::new(kp_long.clone())), vec![], false, &mut rng)
+                .err(),
+            Some(Error::ExpiredLifetime)
+        );
+        assert_eq!(
+            bob.create_commit(
+                vec![Proposal::Add(Box::new(kp_long.clone()))],
+                false,
+                vec![],
+                false,
+                Some(1200),
+                &no_psks,
+                &mut rng,
+            )
+            .err(),
+            Some(Error::ExpiredLifetime)
+        );
+
+        // Alice (no limit) commits inline Add(kp_long); strict Bob MUST reject the Commit!
+        let st_long = alice
+            .create_commit(
+                vec![Proposal::Add(Box::new(kp_long.clone()))],
+                false,
+                vec![],
+                false,
+                Some(1200),
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        let w_long = st_long.welcome.clone().unwrap();
+        let gi_long = st_long.group_info.clone().unwrap();
+        let commit_long = st_long.commit_message.clone().unwrap();
+        assert_eq!(
+            bob.process_message(&commit_long, Some(1200), &no_psks).err(),
+            Some(Error::ExpiredLifetime)
+        );
+
+        // Welcome & ExternalCommit with strict_cfg MUST reject trees containing long-span leaves
+        assert_eq!(
+            Group::<P>::join_from_welcome(&w_long, &kp_long, &sec_long, None, strict_cfg, &no_psks)
+                .err(),
+            Some(Error::ExpiredLifetime)
+        );
+        let mut d_seed = [0u8; 32];
+        rng.fill_bytes(&mut d_seed);
+        assert_eq!(
+            Group::<P>::join_by_external_commit(
+                &gi_long,
+                None,
+                Credential::Basic(b"dave".to_vec()),
+                &d_seed,
+                full_caps(suite),
+                vec![],
+                vec![],
+                vec![],
+                strict_cfg,
+                &no_psks,
+                &mut rng,
+            )
+            .err(),
+            Some(Error::ExpiredLifetime)
+        );
+
+        // Snapshot/restore resets local policy to None; set_max_leaf_lifetime restores it + bumps rev
+        let mac = [0x33u8; 32];
+        let snap = bob.snapshot(&mac).unwrap();
+        let mut bob_restored =
+            Group::<P>::restore(&snap, &mac, Some(bob.group_id()), bob.revision(), 0).unwrap();
+        assert_eq!(bob_restored.config().max_leaf_lifetime, None);
+        let rev_before = bob_restored.revision();
+        bob_restored.set_max_leaf_lifetime(Some(1000)).unwrap();
+        assert_eq!(bob_restored.revision(), rev_before + 1);
+        assert_eq!(
+            bob_restored
+                .process_message(&commit_long, Some(1200), &no_psks)
+                .err(),
+            Some(Error::ExpiredLifetime)
+        );
+    }
+
+    // 4. F-33: GroupSecrets::to_secret_bytes exact-capacity encoding with 0, 1, 2, 4 PSKs
+    {
+        use rmls::types::GroupSecrets;
+        for psk_count in [0usize, 1, 2, 4] {
+            let psks: Vec<PreSharedKeyId> = (0..psk_count)
+                .map(|i| PreSharedKeyId {
+                    psk: if i % 2 == 0 {
+                        Psk::External(vec![0xE0 + i as u8; 16 + i * 7])
+                    } else {
+                        Psk::Resumption {
+                            usage: ResumptionPskUsage::Application,
+                            psk_group_id: vec![0xA0 + i as u8; 12],
+                            psk_epoch: i as u64,
+                        }
+                    },
+                    psk_nonce: vec![0x55; 32],
+                })
+                .collect();
+            let gs = GroupSecrets {
+                joiner_secret: SecretBytes::from_slice(&[0x11; 32]),
+                path_secret: Some(SecretBytes::from_slice(&[0x22; 32])),
+                psks,
+            };
+            let sb = gs.to_secret_bytes().unwrap();
+            let plain = gs.to_bytes().unwrap();
+            assert_eq!(sb.as_slice(), plain.as_slice());
+            let decoded = GroupSecrets::from_bytes(sb.as_slice()).unwrap();
+            assert_eq!(decoded.joiner_secret.as_slice(), &[0x11; 32]);
+            assert_eq!(decoded.psks.len(), psk_count);
+        }
+    }
+
+    // 5. F-31 & F-40: PrivateTreeKeys::set_boxed + 64 MiB aggregate wire decode cap
+    {
+        let mut ptk = rmls::tree::PrivateTreeKeys::new();
+        ptk.set_boxed(4, Box::new(rmls::types::SecretArray::new([0xAA; 32])));
+        ptk.set_boxed(2, Box::new(rmls::types::SecretArray::new([0xBB; 32])));
+        ptk.set_boxed(2, Box::new(rmls::types::SecretArray::new([0xCC; 32])));
+        assert_eq!(ptk.get(2).unwrap().as_array(), &[0xCC; 32]);
+        assert_eq!(ptk.get(4).unwrap().as_array(), &[0xAA; 32]);
+
+        let oversized = vec![0u8; rmls::tree::MAX_TREE_WIRE_BYTES + 1];
+        assert_eq!(
+            rmls::framing::MlsMessage::from_bytes(&oversized).err(),
+            Some(Error::LimitExceeded)
+        );
+        assert_eq!(
+            Welcome::from_bytes(&oversized).err(),
+            Some(Error::LimitExceeded)
+        );
+        assert_eq!(
+            GroupInfo::from_bytes(&oversized).err(),
+            Some(Error::LimitExceeded)
+        );
+    }
+
+    // 6. F-16: revision overflow on receive path cleanly returns RevisionOverflow
+    {
+        let (mut a, _b, _, _) = make_pair::<P>(suite, &mut rng, vec![], vec![]);
+        let gi = a.export_group_info(true, true, &mut rng).unwrap();
+        let mut c_seed = [0u8; 32];
+        rng.fill_bytes(&mut c_seed);
+        let (mut carol, ext_commit) = Group::<P>::join_by_external_commit_with_options(
+            &gi,
+            None,
+            Credential::Basic(b"carol-maxrev".to_vec()),
+            &c_seed,
+            full_caps(suite),
+            vec![],
+            vec![],
+            vec![],
+            GroupConfig::default(),
+            ExternalCommitOptions {
+                initial_revision: u64::MAX,
+                ..Default::default()
+            },
+            &no_psks,
+            &mut rng,
+        )
+        .unwrap();
+        let ProcessedMessage::StagedCommit(a_st) = a
+            .process_message(&ext_commit, Some(2000), &no_psks)
+            .unwrap()
+        else {
+            panic!("expected external commit");
+        };
+        a.merge_staged_commit(*a_st).unwrap();
+        let app = a
+            .create_application_message(b"secret-payload-zeroized", vec![], &mut rng)
+            .unwrap();
+        assert_eq!(
+            carol.process_message(&app, Some(2000), &no_psks).err(),
+            Some(Error::RevisionOverflow)
+        );
+        assert_eq!(
+            carol.create_application_message(b"blocked", vec![], &mut rng).err(),
+            Some(Error::RevisionOverflow)
+        );
+    }
+}
+
+#[test]
+fn audit_7model_recheck_rustcrypto() {
+    run_dual_recheck_regressions::<RustCryptoProvider>();
+}
+
+#[cfg(feature = "libcrux-pq")]
+#[test]
+fn audit_7model_recheck_libcrux_pq() {
+    run_dual_recheck_regressions::<LibcruxPqProvider>();
 }

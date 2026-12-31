@@ -536,11 +536,9 @@ pub fn check_leaf_capabilities(suite: crate::types::CipherSuite, leaf: &LeafNode
     {
         return Err(Error::InvalidLeafNode);
     }
+    // RFC 9420 §13.5: GREASE values in LeafNode.extensions MUST also be listed in capabilities.
     for ext in &leaf.extensions {
-        if ext.extension_type > 5
-            && !is_rfc9420_grease(ext.extension_type)
-            && !leaf.capabilities.extensions.contains(&ext.extension_type)
-        {
+        if ext.extension_type > 5 && !leaf.capabilities.extensions.contains(&ext.extension_type) {
             return Err(Error::UnsupportedExtension(ext.extension_type));
         }
     }

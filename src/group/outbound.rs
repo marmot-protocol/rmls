@@ -54,7 +54,7 @@ impl<P: CryptoProvider> Group<P> {
             authenticated_data,
             body: FramedContentBody::Application(plaintext.to_vec()),
         };
-        let auth = sign_framed_content_cached::<P>(
+        let mut auth = sign_framed_content_cached::<P>(
             self.suite,
             WireFormat::PrivateMessage,
             content,
@@ -65,7 +65,7 @@ impl<P: CryptoProvider> Group<P> {
             rng,
         )?;
 
-        let (priv_msg, send_plan) = protect_private_message_peek::<P>(
+        let protect_res = protect_private_message_peek::<P>(
             self.suite,
             &auth,
             &self.secret_tree,
@@ -73,7 +73,12 @@ impl<P: CryptoProvider> Group<P> {
             self.own_leaf,
             self.config.padding_size,
             rng,
-        )?;
+        );
+        // Zeroize outbound plaintext copy before returning on both success & error paths (F-16).
+        if let FramedContentBody::Application(ref mut app) = auth.content.body {
+            zeroize::Zeroize::zeroize(app);
+        }
+        let (priv_msg, send_plan) = protect_res?;
         let wire = MlsMessage {
             version: ProtocolVersion::Mls10,
             body: MlsMessageBody::PrivateMessage(Box::new(priv_msg)),
@@ -124,6 +129,9 @@ impl<P: CryptoProvider> Group<P> {
             None,
             self.config.allow_new_member_proposals,
         )?;
+        if let Proposal::Add(ref kp) = proposal {
+            super::check_leaf_lifetime_span(&kp.leaf_node, self.config.max_leaf_lifetime)?;
+        }
         let content = FramedContent {
             group_id: self.group_context.group_id.clone(),
             epoch: self.group_context.epoch,
@@ -359,6 +367,7 @@ impl<P: CryptoProvider> Group<P> {
                 inline_proposals,
                 include_pending,
                 self.config.allow_new_member_proposals,
+                self.config.max_leaf_lifetime,
                 now_secs,
                 processor,
                 psk_lookup,
@@ -396,7 +405,7 @@ impl<P: CryptoProvider> Group<P> {
             new_tree.check_unique_keys()?;
             validate_tree_capabilities::<P>(self.suite, &applied.new_extensions, &new_tree)?;
             for (node, sk) in encap.new_path_keys {
-                new_private_keys.set(node, sk);
+                new_private_keys.set_boxed(node, sk);
             }
             (Some(encap.update_path), encap.commit_secret, encap.path_secrets)
         } else {

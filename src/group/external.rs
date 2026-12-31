@@ -131,9 +131,10 @@ impl<P: CryptoProvider> Group<P> {
             return Err(Error::InvalidTreeHash);
         }
         tree.validate::<P>(suite, &gi.group_context.group_id)?;
-        if let Some(now) = opts.now_secs {
-            for l in 0..tree.n_leaves() {
-                if let Some(leaf) = tree.leaf(l)
+        for l in 0..tree.n_leaves() {
+            if let Some(leaf) = tree.leaf(l) {
+                super::check_leaf_lifetime_span(leaf, config.max_leaf_lifetime)?;
+                if let Some(now) = opts.now_secs
                     && let LeafNodeSource::KeyPackage(lt) = leaf.leaf_node_source
                     && !lt.is_valid_at(now)
                 {
@@ -353,7 +354,7 @@ impl<P: CryptoProvider> Group<P> {
 
         let mut private_keys = PrivateTreeKeys::new();
         for (node, sk) in encap.new_path_keys {
-            private_keys.set(node, sk);
+            private_keys.set_boxed(node, sk);
         }
         let (epoch_secrets, secret_tree) = epoch_secrets_full.into_active_and_secret_tree(
             suite,

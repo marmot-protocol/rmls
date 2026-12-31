@@ -65,10 +65,17 @@ pub(crate) fn select_and_apply_commit_proposals<P: CryptoProvider>(
     inline_proposals: Vec<Proposal>,
     include_pending: bool,
     allow_new_member_proposals: bool,
+    max_leaf_lifetime: Option<u64>,
     now_secs: Option<u64>,
     processor: Option<&AppComponentProcessor<'_>>,
     psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
 ) -> Result<(Vec<ProposalOrRef>, AppliedProposals, Vec<Vec<u8>>)> {
+    // Reject inline Add proposals exceeding local max_leaf_lifetime upfront (F-30).
+    for p in &inline_proposals {
+        if let Proposal::Add(kp) = p {
+            super::check_leaf_lifetime_span(&kp.leaf_node, max_leaf_lifetime)?;
+        }
+    }
     let pending = &queue.pending;
     let mut skipped_proposal_refs: Vec<Vec<u8>> = Vec::new();
     let inline_has_reinit = inline_proposals
@@ -273,12 +280,13 @@ pub(crate) fn select_and_apply_commit_proposals<P: CryptoProvider>(
                     }
                 }
                 (Proposal::Add(kp), _) => {
+                    let span_ok = super::check_leaf_lifetime_span(&kp.leaf_node, max_leaf_lifetime).is_ok();
                     let dup_ek = active_eks.contains(&kp.leaf_node.encryption_key)
                         || active_init_keys.contains(&kp.leaf_node.encryption_key);
                     let dup_sk = active_sks.contains(&kp.leaf_node.signature_key);
                     let dup_ik = active_init_keys.contains(&kp.init_key)
                         || active_eks.contains(&kp.init_key);
-                    if !dup_ek && !dup_sk && !dup_ik {
+                    if span_ok && !dup_ek && !dup_sk && !dup_ik {
                         active_eks.insert(kp.leaf_node.encryption_key.clone());
                         active_sks.insert(kp.leaf_node.signature_key.clone());
                         active_init_keys.insert(kp.init_key.clone());
@@ -392,22 +400,82 @@ pub(crate) fn select_and_apply_commit_proposals<P: CryptoProvider>(
             let (mut cur_applied, remaining) = match try_apply(&kept) {
                 Ok(ap) => (ap, other_pending),
                 Err(_) => {
-                    // Seed with structurally valid pending Removes + component declarations first
-                    let (pre_seed, rest): (Vec<&PendingProposal>, Vec<&PendingProposal>) =
-                        other_pending.into_iter().partition(|p| {
-                            matches!(
-                                p.proposal,
-                                Proposal::Remove(_)
-                                    | Proposal::GroupContextExtensions(_)
-                                    | Proposal::AppDataUpdate {
-                                        component_id: COMP_APP_COMPONENTS | COMP_SAFE_AAD,
-                                        ..
+                    // Stage 1 (F-19): admit pending Removes first so an unrelated invalid
+                    // pending GCE/declaration cannot abort a valid inline proposal that only
+                    // needed a pending Remove to succeed.
+                    let (pending_removes, non_removes): (
+                        Vec<&PendingProposal>,
+                        Vec<&PendingProposal>,
+                    ) = other_pending
+                        .into_iter()
+                        .partition(|p| matches!(p.proposal, Proposal::Remove(_)));
+                    kept.extend(pending_removes);
+                    if let Ok(ap) = try_apply(&kept) {
+                        (ap, non_removes)
+                    } else {
+                        // Stage 2: an inline proposal may depend on a pending GCE or component
+                        // declaration. Try each declaration seed individually so one invalid
+                        // pending GCE never poisons valid seeds!
+                        let (decl_seeds, rest): (Vec<&PendingProposal>, Vec<&PendingProposal>) =
+                            non_removes.into_iter().partition(|p| {
+                                matches!(
+                                    p.proposal,
+                                    Proposal::GroupContextExtensions(_)
+                                        | Proposal::AppDataUpdate {
+                                            component_id: COMP_APP_COMPONENTS | COMP_SAFE_AAD,
+                                            ..
+                                        }
+                                )
+                            });
+                        let mut found: Option<AppliedProposals> = None;
+                        let mut unused_decls: Vec<&PendingProposal> = Vec::new();
+                        for seed in decl_seeds {
+                            if found.is_some() {
+                                unused_decls.push(seed);
+                                continue;
+                            }
+                            kept.push(seed);
+                            match try_apply(&kept) {
+                                Ok(ap) => found = Some(ap),
+                                Err(_) => {
+                                    kept.pop();
+                                    unused_decls.push(seed);
+                                }
+                            }
+                        }
+                        let ap = match found {
+                            Some(ap) => ap,
+                            None => {
+                                // Joint dependency fallback: admit only individually valid
+                                // declaration seeds (skipping any invalid pending GCE).
+                                let mut still_unused = Vec::new();
+                                for seed in unused_decls {
+                                    let single = [ProposalOrRef::Reference(seed.reference.clone())];
+                                    let ok = apply_commit_proposals::<P>(
+                                        suite,
+                                        group_context,
+                                        tree,
+                                        queue,
+                                        Sender::Member(own_leaf),
+                                        Some(own_leaf),
+                                        &single,
+                                        now_secs,
+                                        processor,
+                                    )
+                                    .is_ok();
+                                    if ok {
+                                        kept.push(seed);
+                                    } else {
+                                        still_unused.push(seed);
                                     }
-                            )
-                        });
-                    kept.extend(pre_seed);
-                    let ap = try_apply(&kept)?;
-                    (ap, rest)
+                                }
+                                unused_decls = still_unused;
+                                try_apply(&kept)?
+                            }
+                        };
+                        unused_decls.extend(rest);
+                        (ap, unused_decls)
+                    }
                 }
             };
 

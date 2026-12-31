@@ -411,6 +411,10 @@ impl Encode for MlsMessage {
 
 impl Decode for MlsMessage {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        // Aggregate wire input cap matching MAX_TREE_WIRE_BYTES (64 MiB, F-40).
+        if r.remaining() > crate::tree::MAX_TREE_WIRE_BYTES {
+            return Err(Error::LimitExceeded);
+        }
         let version = ProtocolVersion::decode(r)?;
         let wf = WireFormat::decode(r)?;
         let body = match wf {

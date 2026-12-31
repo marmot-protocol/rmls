@@ -48,19 +48,37 @@ fn encode_private_content_aad(
     Ok(w.into_bytes())
 }
 
+fn zeroize_application_body(body: &mut FramedContentBody) {
+    if let FramedContentBody::Application(app) = body {
+        app.zeroize();
+    }
+}
+
 /// Sign `FramedContent` into `AuthenticatedContent` (RFC 9420 §6.1).
 pub fn sign_framed_content<P: CryptoProvider>(
     suite: CipherSuite,
     wire_format: WireFormat,
-    content: FramedContent,
+    mut content: FramedContent,
     group_context: Option<&GroupContext>,
     confirmation_tag: Option<Vec<u8>>,
     sig_seed: &[u8; 32],
     rng: &mut impl CryptoRng,
 ) -> Result<AuthenticatedContent> {
-    let tbs = content.encode_tbs_secret(wire_format, group_context)?;
+    let tbs = match content.encode_tbs_secret(wire_format, group_context) {
+        Ok(t) => t,
+        Err(e) => {
+            zeroize_application_body(&mut content.body);
+            return Err(e);
+        }
+    };
     let signature =
-        sign_with_label::<P>(suite, sig_seed, b"FramedContentTBS", tbs.as_slice(), rng)?;
+        match sign_with_label::<P>(suite, sig_seed, b"FramedContentTBS", tbs.as_slice(), rng) {
+            Ok(s) => s,
+            Err(e) => {
+                zeroize_application_body(&mut content.body);
+                return Err(e);
+            }
+        };
     Ok(AuthenticatedContent {
         wire_format,
         content,
@@ -76,22 +94,34 @@ pub fn sign_framed_content<P: CryptoProvider>(
 pub fn sign_framed_content_cached<P: CryptoProvider>(
     suite: CipherSuite,
     wire_format: WireFormat,
-    content: FramedContent,
+    mut content: FramedContent,
     group_context_bytes: Option<&[u8]>,
     confirmation_tag: Option<Vec<u8>>,
     cached_sig: Option<&ExpandedSigKey>,
     sig_seed: &[u8; 32],
     rng: &mut impl CryptoRng,
 ) -> Result<AuthenticatedContent> {
-    let tbs = content.encode_tbs_secret_with_gc_bytes(wire_format, group_context_bytes)?;
-    let signature = sign_with_label_cached::<P>(
+    let tbs = match content.encode_tbs_secret_with_gc_bytes(wire_format, group_context_bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            zeroize_application_body(&mut content.body);
+            return Err(e);
+        }
+    };
+    let signature = match sign_with_label_cached::<P>(
         suite,
         cached_sig,
         sig_seed,
         b"FramedContentTBS",
         tbs.as_slice(),
         rng,
-    )?;
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            zeroize_application_body(&mut content.body);
+            return Err(e);
+        }
+    };
     Ok(AuthenticatedContent {
         wire_format,
         content,

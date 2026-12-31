@@ -210,13 +210,23 @@ impl<P: CryptoProvider> Group<P> {
                 pe.sender_data_secret.as_slice(),
                 Some(self.own_leaf),
             )?;
-            let FramedContentBody::Application(plaintext) = unprot.auth_content.content.body else {
+            let FramedContentBody::Application(mut plaintext) = unprot.auth_content.content.body else {
                 return Err(Error::InvalidProposal);
             };
-            let next_rev = self.revision.checked_add(1).ok_or(Error::RevisionOverflow)?;
-            self.past_epochs[pe_idx]
+            let next_rev = match self.revision.checked_add(1) {
+                Some(r) => r,
+                None => {
+                    zeroize::Zeroize::zeroize(&mut plaintext);
+                    return Err(Error::RevisionOverflow);
+                }
+            };
+            if let Err(e) = self.past_epochs[pe_idx]
                 .secret_tree
-                .commit_receive_key::<P>(unprot.ratchet_plan)?;
+                .commit_receive_key::<P>(unprot.ratchet_plan)
+            {
+                zeroize::Zeroize::zeroize(&mut plaintext);
+                return Err(e);
+            }
             self.revision = next_rev;
             return Ok(ProcessedMessage::Application {
                 sender_leaf: unprot.sender_data.leaf_index,
@@ -248,10 +258,18 @@ impl<P: CryptoProvider> Group<P> {
         )?;
 
         match unprot.auth_content.content.body {
-            FramedContentBody::Application(plaintext) => {
-                let next_rev = self.revision.checked_add(1).ok_or(Error::RevisionOverflow)?;
-                self.secret_tree
-                    .commit_receive_key::<P>(unprot.ratchet_plan)?;
+            FramedContentBody::Application(mut plaintext) => {
+                let next_rev = match self.revision.checked_add(1) {
+                    Some(r) => r,
+                    None => {
+                        zeroize::Zeroize::zeroize(&mut plaintext);
+                        return Err(Error::RevisionOverflow);
+                    }
+                };
+                if let Err(e) = self.secret_tree.commit_receive_key::<P>(unprot.ratchet_plan) {
+                    zeroize::Zeroize::zeroize(&mut plaintext);
+                    return Err(e);
+                }
                 self.revision = next_rev;
                 Ok(ProcessedMessage::Application {
                     sender_leaf: unprot.sender_data.leaf_index,
@@ -272,12 +290,8 @@ impl<P: CryptoProvider> Group<P> {
                     now_secs,
                     self.config.allow_new_member_proposals,
                 )?;
-                if let Some(max_lt) = self.config.max_leaf_lifetime
-                    && let Proposal::Add(ref kp) = **prop
-                    && let crate::types::LeafNodeSource::KeyPackage(lt) = kp.leaf_node.leaf_node_source
-                    && lt.not_after.saturating_sub(lt.not_before) > max_lt
-                {
-                    return Err(Error::ExpiredLifetime);
+                if let Proposal::Add(ref kp) = **prop {
+                    super::check_leaf_lifetime_span(&kp.leaf_node, self.config.max_leaf_lifetime)?;
                 }
                 let next_rev = self.revision.checked_add(1).ok_or(Error::RevisionOverflow)?;
                 let reference =
@@ -340,12 +354,8 @@ impl<P: CryptoProvider> Group<P> {
                     now_secs,
                     self.config.allow_new_member_proposals,
                 )?;
-                if let Some(max_lt) = self.config.max_leaf_lifetime
-                    && let Proposal::Add(ref kp) = **prop
-                    && let crate::types::LeafNodeSource::KeyPackage(lt) = kp.leaf_node.leaf_node_source
-                    && lt.not_after.saturating_sub(lt.not_before) > max_lt
-                {
-                    return Err(Error::ExpiredLifetime);
+                if let Proposal::Add(ref kp) = **prop {
+                    super::check_leaf_lifetime_span(&kp.leaf_node, self.config.max_leaf_lifetime)?;
                 }
                 let next_rev = self.revision.checked_add(1).ok_or(Error::RevisionOverflow)?;
                 let reference = make_proposal_ref::<P>(self.suite, &auth.to_bytes()?)?;
@@ -415,6 +425,9 @@ impl<P: CryptoProvider> Group<P> {
             now_secs,
             opts.app_processor,
         )?;
+        for (_, kp) in &applied.added_members {
+            super::check_leaf_lifetime_span(&kp.leaf_node, self.config.max_leaf_lifetime)?;
+        }
 
         if applied.path_required && commit.path.is_none() {
             return Err(Error::MissingUpdatePath);

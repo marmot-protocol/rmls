@@ -52,8 +52,10 @@ pub struct GroupConfig {
     /// Defaults to `false` so outsiders cannot queue or inject proposals without explicit host opt-in.
     pub allow_new_member_proposals: bool,
     /// Optional maximum allowed `LeafNode` lifetime span (`not_after - not_before`, RFC 9420 §7.2, F-30).
-    /// When `Some(max_span)`, incoming `KeyPackage` / `Add` lifetimes exceeding `max_span` seconds
-    /// are rejected with `Error::ExpiredLifetime`.
+    /// Enforced on group creation, inbound/outbound `Add` proposals, `Add`s inside Commits, and
+    /// leaves in Welcome / ExternalCommit trees (peers must agree on compatible limits so stricter
+    /// limits do not diverge on Commits). Not serialized in Snapshot v2; re-apply after `restore*`
+    /// with `Group::set_max_leaf_lifetime`.
     pub max_leaf_lifetime: Option<u64>,
 }
 
@@ -366,6 +368,11 @@ impl<P: CryptoProvider> Group<P> {
         };
         let joined =
             process_welcome::<P>(&welcome, kp, kp_secrets, external_tree, now_secs, psk_lookup)?;
+        for l in 0..joined.tree.n_leaves() {
+            if let Some(leaf) = joined.tree.leaf(l) {
+                check_leaf_lifetime_span(leaf, config.max_leaf_lifetime)?;
+            }
+        }
         let suite = joined.group_context.cipher_suite;
         let n_leaves = joined.tree.n_leaves();
         let (epoch_secrets, secret_tree) = joined
@@ -462,33 +469,16 @@ impl<P: CryptoProvider> Group<P> {
 
     // --- Accessors ---
 
-    pub fn suite(&self) -> CipherSuite {
-        self.suite
-    }
-    pub fn group_id(&self) -> &[u8] {
-        &self.group_context.group_id
-    }
-    pub fn epoch(&self) -> u64 {
-        self.group_context.epoch
-    }
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-    pub fn own_leaf(&self) -> u32 {
-        self.own_leaf
-    }
-    pub fn is_suspended(&self) -> bool {
-        self.suspended
-    }
-    pub fn is_evicted(&self) -> bool {
-        self.evicted
-    }
-    pub fn config(&self) -> GroupConfig {
-        self.config
-    }
+    pub fn suite(&self) -> CipherSuite { self.suite }
+    pub fn group_id(&self) -> &[u8] { &self.group_context.group_id }
+    pub fn epoch(&self) -> u64 { self.group_context.epoch }
+    pub fn revision(&self) -> u64 { self.revision }
+    pub fn own_leaf(&self) -> u32 { self.own_leaf }
+    pub fn is_suspended(&self) -> bool { self.suspended }
+    pub fn is_evicted(&self) -> bool { self.evicted }
+    pub fn config(&self) -> GroupConfig { self.config }
     /// Update whether unauthenticated `Sender::NewMemberProposal` (`Add`) proposals are accepted.
-    /// Advances `revision` with checked overflow when the setting changes so persisted snapshots
-    /// maintain strict revision monotonicity.
+    /// Advances `revision` with checked overflow when changed.
     pub fn set_allow_new_member_proposals(&mut self, allow: bool) -> Result<()> {
         if self.config.allow_new_member_proposals != allow {
             let next_rev = self.revision.checked_add(1).ok_or(Error::RevisionOverflow)?;
@@ -497,27 +487,27 @@ impl<P: CryptoProvider> Group<P> {
         }
         Ok(())
     }
-    pub fn suspended_reinit(&self) -> Option<&ReInitProposal> {
-        self.suspended_reinit.as_ref()
+    /// Update local maximum `KeyPackage` leaf lifetime span (seconds, F-30). Not serialized in
+    /// Snapshot v2; call after `restore*` to re-apply a custom policy. Advances `revision` on change.
+    pub fn set_max_leaf_lifetime(&mut self, max_leaf_lifetime: Option<u64>) -> Result<()> {
+        if self.config.max_leaf_lifetime != max_leaf_lifetime {
+            let next_rev = self.revision.checked_add(1).ok_or(Error::RevisionOverflow)?;
+            self.config.max_leaf_lifetime = max_leaf_lifetime;
+            self.revision = next_rev;
+        }
+        Ok(())
     }
-    pub fn group_context(&self) -> &GroupContext {
-        &self.group_context
-    }
-    pub fn tree(&self) -> &RatchetTree {
-        &self.tree
-    }
+    pub fn suspended_reinit(&self) -> Option<&ReInitProposal> { self.suspended_reinit.as_ref() }
+    pub fn group_context(&self) -> &GroupContext { &self.group_context }
+    pub fn tree(&self) -> &RatchetTree { &self.tree }
     /// Iterate over all non-blank `(leaf_index, &LeafNode)` members in the current epoch.
     pub fn members(&self) -> impl Iterator<Item = (u32, &LeafNode)> {
         (0..self.tree.n_leaves()).filter_map(|l| self.tree.leaf(l).map(|node| (l, node)))
     }
     /// Look up a specific member's `LeafNode` by leaf index.
-    pub fn member(&self, leaf_idx: u32) -> Option<&LeafNode> {
-        self.tree.leaf(leaf_idx)
-    }
+    pub fn member(&self, leaf_idx: u32) -> Option<&LeafNode> { self.tree.leaf(leaf_idx) }
     /// Number of active non-blank members in the current epoch.
-    pub fn member_count(&self) -> usize {
-        self.members().count()
-    }
+    pub fn member_count(&self) -> usize { self.members().count() }
     /// Return leaf indices of active members whose `KeyPackage` leaf lifetime is expired at `now_secs`
     /// (lets hosts inspect/prune idle expired leaves without blocking catch-up Welcome joins, F-29).
     pub fn expired_peer_leaves(&self, now_secs: u64) -> Vec<u32> {
@@ -529,33 +519,20 @@ impl<P: CryptoProvider> Group<P> {
             .collect()
     }
     /// Encode the current `RatchetTree` in RFC 9420 §12.4.3.3 wire format (for out-of-band distribution).
-    pub fn export_ratchet_tree(&self) -> Result<Vec<u8>> {
-        self.tree.encode_wire()
-    }
-    pub fn tree_hash(&self) -> &[u8] {
-        &self.group_context.tree_hash
-    }
+    pub fn export_ratchet_tree(&self) -> Result<Vec<u8>> { self.tree.encode_wire() }
+    pub fn tree_hash(&self) -> &[u8] { &self.group_context.tree_hash }
     pub fn epoch_authenticator(&self) -> Result<&[u8]> {
-        if self.evicted {
-            return Err(Error::GroupEvicted);
-        }
+        if self.evicted { return Err(Error::GroupEvicted); }
         Ok(self.epoch_secrets.epoch_authenticator.as_slice())
     }
     pub fn resumption_psk(&self) -> Result<SecretBytes> {
-        if self.evicted {
-            return Err(Error::GroupEvicted);
-        }
+        if self.evicted { return Err(Error::GroupEvicted); }
         Ok(self.epoch_secrets.resumption_psk.clone())
     }
-    pub fn pending_proposals(&self) -> &[PendingProposal] {
-        &self.queue.pending
-    }
+    pub fn pending_proposals(&self) -> &[PendingProposal] { &self.queue.pending }
     pub fn export_secret(&self, label: &[u8], context: &[u8], length: usize) -> Result<SecretBytes> {
-        if self.evicted {
-            return Err(Error::GroupEvicted);
-        }
-        self.epoch_secrets
-            .export_secret::<P>(self.suite, label, context, length)
+        if self.evicted { return Err(Error::GroupEvicted); }
+        self.epoch_secrets.export_secret::<P>(self.suite, label, context, length)
     }
 
     /// Export signed `MLSMessage(GroupInfo)` for external commits or inspection.
@@ -795,4 +772,17 @@ impl<P: CryptoProvider> Group<P> {
     pub fn unknown_optional_tlvs(&self) -> &[(u16, Vec<u8>)] {
         &self.unknown_optional_tlvs
     }
+}
+
+pub(crate) fn check_leaf_lifetime_span(
+    leaf: &LeafNode,
+    max_leaf_lifetime: Option<u64>,
+) -> Result<()> {
+    if let Some(max_lt) = max_leaf_lifetime
+        && let LeafNodeSource::KeyPackage(lt) = leaf.leaf_node_source
+        && lt.not_after.saturating_sub(lt.not_before) > max_lt
+    {
+        return Err(Error::ExpiredLifetime);
+    }
+    Ok(())
 }

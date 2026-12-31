@@ -31,6 +31,17 @@ impl PrivateTreeKeys {
         }
     }
 
+    /// Insert or replace a heap-boxed key without moving `SecretArray<32>` out of its `Box`
+    /// (prevents freeing an unwiped heap copy, F-31).
+    pub fn set_boxed(&mut self, node: u32, sk: Box<SecretArray<32>>) {
+        if let Some(entry) = self.keys.iter_mut().find(|(n, _)| *n == node) {
+            entry.1 = sk;
+        } else {
+            self.keys.push((node, sk));
+            self.keys.sort_by_key(|(n, _)| *n);
+        }
+    }
+
     pub fn get(&self, node: u32) -> Option<&SecretArray<32>> {
         self.keys
             .iter()

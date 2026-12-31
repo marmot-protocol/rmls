@@ -60,12 +60,12 @@ impl PartialEq for RatchetTree {
 
 impl Eq for RatchetTree {}
 
-/// Output of TreeKEM `encap_path` (`UpdatePath`, `commit_secret`, and new private path keys).
+/// Output of TreeKEM `encap_path` (`UpdatePath`, `commit_secret`, and boxed private path keys).
 pub struct EncapPathResult {
     pub update_path: UpdatePath,
     pub commit_secret: SecretBytes,
     pub path_secrets: Vec<(u32, SecretBytes)>,
-    pub new_path_keys: Vec<(u32, SecretArray<32>)>,
+    pub new_path_keys: Vec<(u32, Box<SecretArray<32>>)>,
 }
 
 impl RatchetTree {
@@ -320,8 +320,8 @@ impl RatchetTree {
         new_leaf.encryption_key = leaf_pk;
 
         let mut path_secrets: Vec<(u32, SecretBytes)> = Vec::with_capacity(fdp.len() + 1);
-        let mut new_path_keys: Vec<(u32, SecretArray<32>)> = Vec::with_capacity(fdp.len() + 1);
-        new_path_keys.push((leaf_node_idx, leaf_sk));
+        let mut new_path_keys: Vec<(u32, Box<SecretArray<32>>)> = Vec::with_capacity(fdp.len() + 1);
+        new_path_keys.push((leaf_node_idx, Box::new(leaf_sk)));
 
         let mut cur_secret = SecretBytes::from_slice(leaf_secret);
         let mut parent_pks: Vec<Vec<u8>> = Vec::with_capacity(fdp.len());
@@ -330,7 +330,7 @@ impl RatchetTree {
             let node_secret = derive_secret::<P>(suite, cur_secret.as_slice(), b"node")?;
             let (sk, pk) = hpke::derive_key_pair::<P>(suite, node_secret.as_slice())?;
             path_secrets.push((pnode, cur_secret.clone()));
-            new_path_keys.push((pnode, sk));
+            new_path_keys.push((pnode, Box::new(sk)));
             parent_pks.push(pk);
         }
         let commit_secret = derive_secret::<P>(suite, cur_secret.as_slice(), b"path")?;
@@ -588,7 +588,7 @@ impl RatchetTree {
         }
 
         for (pnode, psk) in derived_keys {
-            private_keys.set(pnode, *psk);
+            private_keys.set_boxed(pnode, psk);
         }
         Ok(cur_secret)
     }
@@ -630,7 +630,7 @@ impl RatchetTree {
             cur_secret = derive_secret::<P>(suite, cur_secret.as_slice(), b"path")?;
         }
         for (pnode, psk) in derived {
-            private_keys.set(pnode, *psk);
+            private_keys.set_boxed(pnode, psk);
         }
         Ok(())
     }
