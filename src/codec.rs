@@ -282,7 +282,7 @@ impl Writer {
 
     /// Zero-allocation byte-counting writer for exact wire-length queries.
     #[inline]
-    pub fn counting() -> Self {
+    pub(crate) fn counting() -> Self {
         Self {
             buf: Vec::new(),
             counting: true,

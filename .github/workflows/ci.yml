@@ -68,18 +68,19 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Install pinned Lean 4 (elan v4.2.0) & tla2tools.jar (v1.8.0) with SHA-256 verification
+      - name: Install pinned Lean 4 (elan v4.2.0 + Lean v4.37.1) & tla2tools.jar (v1.8.0) with SHA-256 verification
         run: |
-          curl -sSfL -o /tmp/elan-init.sh \
-            https://raw.githubusercontent.com/leanprover/elan/861dbdae27298421f11eb345f34ccee86f4a8c7e/elan-init.sh
-          echo "4bacca9502cb89736fe63d2685abc2947cfbf34dc87673504f1bb4c43eda9264  /tmp/elan-init.sh" | sha256sum -c -
-          sh /tmp/elan-init.sh -y --default-toolchain stable
-          rm -f /tmp/elan-init.sh
+          curl -sSfL -o /tmp/elan.tar.gz \
+            https://github.com/leanprover/elan/releases/download/v4.2.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          echo "620db834935d0da55ac9cda207b2e370e8034061cbb0228af5eb6c14b02f0c0c  /tmp/elan.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/elan.tar.gz -C /tmp elan-init
+          /tmp/elan-init -y --default-toolchain leanprover/lean4:v4.37.1
+          rm -f /tmp/elan.tar.gz /tmp/elan-init
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           mkdir -p "$HOME/.local/share/rmls-tools"
           curl -sSfL -o "$HOME/.local/share/rmls-tools/tla2tools.jar" \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          echo "649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf  $HOME/.local/share/rmls-tools/tla2tools.jar" | sha256sum -c -
+          echo "31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c  $HOME/.local/share/rmls-tools/tla2tools.jar" | sha256sum -c -
       - name: Install pinned Kani verifier (0.69.0)
         run: |
           cargo install --locked kani-verifier --version 0.69.0

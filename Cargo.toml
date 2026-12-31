@@ -14,6 +14,7 @@ exclude = [
     "formal/**",
     "scripts/**",
     "tests/fuzz_coverage_replay.rs",
+    "tests/ietf_vectors.rs",
 ]
 
 [features]

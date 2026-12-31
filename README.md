@@ -166,7 +166,7 @@ cargo run --manifest-path interop/Cargo.toml --release
 
 > **Note for downstream consumers:**
 > - **256 KiB debug stacks:** Cargo ignores `[profile.dev.package.*]` in dependency manifests. To run `rmls` on 256 KiB stacks in **debug** builds, add `[profile.dev.package.ml-kem] opt-level = 2`, `[profile.dev.package.ml-dsa] opt-level = 2`, and (if using `libcrux-pq`) `[profile.dev.package.libcrux-ml-kem] opt-level = 2` to your workspace root `Cargo.toml` (release builds work with default settings).
-> - **Published crate packaging:** `cargo package` excludes checkout-only external fixtures (`fixtures/ietf/`, `tests/fuzz_coverage_replay.rs`, `formal/`, `scripts/`) so published packages are deterministic; run `./scripts/fetch-vectors.sh` and `./scripts/fuzz-replay.sh` from a source checkout.
+> - **Published crate packaging:** `cargo package` excludes checkout-only external fixtures (`fixtures/ietf/`, `tests/ietf_vectors.rs`, `tests/fuzz_coverage_replay.rs`, `formal/`, `scripts/`) so published packages are deterministic and self-contained; run `./scripts/fetch-vectors.sh` and `./scripts/fuzz-replay.sh` from a source checkout.
 
 ## Security & License
 
