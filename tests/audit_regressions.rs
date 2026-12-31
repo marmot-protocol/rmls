@@ -1025,6 +1025,7 @@ fn export_and_validate_live_tla_trace() {
         sent_app: u64,
         recv_high: [u64; 3],
         recv_consumed: [Vec<u64>; 3],
+        delivered_app: [Vec<u64>; 3],
         skipped: [Vec<u64>; 3],
         past_consumed: [[Vec<u64>; 3]; 3],
         pending: u64,
@@ -1045,6 +1046,7 @@ fn export_and_validate_live_tla_trace() {
 
     let mut sr_counts = [0u64; 3];
     let mut prev_ep = [0u64; 3];
+    let mut delivered: [[Vec<u64>; 3]; 3] = Default::default();
     let mut winning_tree = [100u64, 0, 0];
     let mut trace: Vec<GlobalSnap> = Vec::new();
 
@@ -1054,7 +1056,8 @@ fn export_and_validate_live_tla_trace() {
                       staged: &[Option<&rmls::group::StagedCommit<RustCryptoProvider>>; 3],
                       winning: [u64; 3],
                       sr_counts: &mut [u64; 3],
-                      prev_ep: &mut [u64; 3]| {
+                      prev_ep: &mut [u64; 3],
+                      delivered: &mut [[Vec<u64>; 3]; 3]| {
         let mut snaps: Vec<MemberSnap> = Vec::with_capacity(3);
         for i in 0..3 {
             let raw = members[i].snapshot(&mac_key).unwrap();
@@ -1062,6 +1065,7 @@ fn export_and_validate_live_tla_trace() {
             let rel_ep = sd.group_context.epoch - base_ep;
             if rel_ep > prev_ep[i] {
                 sr_counts[i] = 0;
+                delivered[i] = Default::default();
                 prev_ep[i] = rel_ep;
             }
             let tid = get_tree_id(rel_ep, &sd.group_context.tree_hash);
@@ -1102,9 +1106,6 @@ fn export_and_validate_live_tla_trace() {
                 }
             }
             let sr_issued = sd.queue.own_self_remove.is_some();
-            if sr_issued && sr_counts[i] == 0 {
-                sr_counts[i] = 1;
-            }
             let (st_base_ep, st_base_tree, st_next_tree, st_is_reinit) = match staged[i] {
                 Some(sc) => {
                     let blob = sc.export(&mac_key, b"").expect("StagedCommit::export must succeed");
@@ -1127,6 +1128,7 @@ fn export_and_validate_live_tla_trace() {
                 sent_app,
                 recv_high,
                 recv_consumed,
+                delivered_app: delivered[i].clone(),
                 skipped,
                 past_consumed,
                 pending: sd.queue.pending.len() as u64,
@@ -1145,61 +1147,118 @@ fn export_and_validate_live_tla_trace() {
         });
     };
 
-    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
 
     // 1. Alice sends gen 0 & gen 1
     let m0 = members[0].create_application_message(b"t0", vec![], &mut rng).unwrap();
-    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
     let m1 = members[0].create_application_message(b"t1", vec![], &mut rng).unwrap();
-    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
 
-    // 2. Bob receives out-of-order gen 1 (skips 0), then replay rejection (zero burn!), then gen 0
+    // 2a. Genuine NonzeroPadding attack crafted for Alice gen 0 -> Bob MUST reject with zero state burn (F-42)!
+    {
+        let a_snap = members[0].snapshot(&mac_key).unwrap();
+        let a_sd = decode_snapshot::<RustCryptoProvider>(&a_snap, &mac_key, None, 0).unwrap();
+        let b_snap = members[1].snapshot(&mac_key).unwrap();
+        let b_sd = decode_snapshot::<RustCryptoProvider>(&b_snap, &mac_key, None, 0).unwrap();
+        let (gk, _) = b_sd
+            .secret_tree
+            .peek_receive_key::<RustCryptoProvider>(0, Some(1), ContentType::Application, 0)
+            .unwrap();
+        let rg = [0x11, 0x22, 0x33, 0x44];
+        let nonce = apply_reuse_guard(gk.nonce.as_array(), &rg);
+        let mut pt = Writer::new();
+        FramedContentBody::Application(b"forged".to_vec()).encode_body(&mut pt).unwrap();
+        FramedContentAuthData { signature: vec![0xAA; suite.sig_len()], confirmation_tag: None }
+            .encode_for(ContentType::Application, &mut pt)
+            .unwrap();
+        pt.write_bytes(&[0x00, 0x01]); // nonzero padding!
+        let mut aad = Writer::new();
+        aad.write_opaque(members[0].group_id()).unwrap();
+        aad.write_u64(members[0].epoch());
+        ContentType::Application.encode(&mut aad).unwrap();
+        aad.write_opaque(&[]).unwrap();
+        let ct = RustCryptoProvider::aead_seal(suite, gk.key.as_slice(), nonce.as_slice(), aad.as_slice(), pt.as_slice()).unwrap();
+        let sd_gk = SecretTree::sender_data_key_nonce::<RustCryptoProvider>(
+            suite, a_sd.epoch_secrets.sender_data_secret.as_slice(), &ct
+        ).unwrap();
+        let mut sd_aad = Writer::new();
+        sd_aad.write_opaque(members[0].group_id()).unwrap();
+        sd_aad.write_u64(members[0].epoch());
+        ContentType::Application.encode(&mut sd_aad).unwrap();
+        let enc_sd = RustCryptoProvider::aead_seal(
+            suite, sd_gk.key.as_slice(), sd_gk.nonce.as_slice(), sd_aad.as_slice(),
+            SenderData { leaf_index: 0, generation: 0, reuse_guard: rg }.to_secret_array().as_slice(),
+        ).unwrap();
+        let bad_pad_wire = MlsMessage {
+            version: ProtocolVersion::Mls10,
+            body: MlsMessageBody::PrivateMessage(Box::new(PrivateMessage {
+                group_id: members[0].group_id().to_vec(),
+                epoch: members[0].epoch(),
+                content_type: ContentType::Application,
+                authenticated_data: vec![],
+                encrypted_sender_data: enc_sd,
+                ciphertext: ct,
+            })),
+        }.to_bytes().unwrap();
+        assert_eq!(members[1].process_message(&bad_pad_wire, Some(2000), &|_| None).err(), Some(Error::NonzeroPadding));
+        record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
+    }
+
+    // 2b. Bob receives out-of-order gen 1 (skips 0), then replay rejection (zero burn!), then gen 0
     members[1].process_message(&m1, Some(2000), &|_| None).unwrap();
-    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    delivered[1][0].push(1);
+    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
     // Replay gen 1 rejected -> zero state mutation
     assert!(members[1].process_message(&m1, Some(2000), &|_| None).is_err());
-    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
     // Consume skipped gen 0
     members[1].process_message(&m0, Some(2000), &|_| None).unwrap();
-    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    delivered[1][0].push(0);
+    delivered[1][0].sort_unstable();
+    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
 
-    // 3. Carol issues SelfRemove then ClearPending -> epoch guard survives!
+    // 3. Carol issues SelfRemove (honest counter increment!) then ClearPending -> epoch guard survives!
     let _ = members[2].propose_self_remove(vec![], &mut rng).unwrap();
-    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    sr_counts[2] += 1;
+    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
     members[2].clear_pending().unwrap();
-    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
 
     // 4. Competing commits! Alice stages a PRIVATE commit; Bob stages a competing public commit!
     let st_a = members[0]
         .create_private_commit(vec![], false, vec![], Some(2000), &|_| None, &mut rng)
         .unwrap();
     let c_a_wire = st_a.commit_message.clone().unwrap();
-    record(&mut trace, &members, &[Some(&st_a), None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[Some(&st_a), None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
 
     let st_b_loser = members[1]
         .create_commit(vec![], false, vec![], false, Some(2000), &|_| None, &mut rng)
         .unwrap();
-    record(&mut trace, &members, &[Some(&st_a), Some(&st_b_loser), None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[Some(&st_a), Some(&st_b_loser), None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
 
     // DS finalizes Alice's private commit as winningTree[1]!
     winning_tree[1] = trace.last().unwrap().m[0].st_next_tree;
-    record(&mut trace, &members, &[Some(&st_a), Some(&st_b_loser), None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[Some(&st_a), Some(&st_b_loser), None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
 
     // Alice merges her winning private commit
     members[0].merge_staged_commit(st_a).unwrap();
-    record(&mut trace, &members, &[None, Some(&st_b_loser), None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[None, Some(&st_b_loser), None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
 
-    // Bob discards losing staged commit, stages & merges Alice's winning private commit!
+    // Explicit RejectStaleStaged step: Bob discards losing staged commit before staging Alice's winner (F-42)
+    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
+
+    // Bob stages & merges Alice's winning private commit!
     let ProcessedMessage::StagedCommit(bst) =
         members[1].process_message(&c_a_wire, Some(2000), &|_| None).unwrap()
     else {
         panic!("expected commit");
     };
-    record(&mut trace, &members, &[None, Some(&bst), None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[None, Some(&bst), None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
     members[1].merge_staged_commit(*bst).unwrap();
     // Stale losing commit MUST be rejected!
     assert!(matches!(members[1].merge_staged_commit(st_b_loser), Err(Error::StaleStagedCommit)));
-    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
 
     // Carol stages & merges Alice's winning private commit, THEN decrypts delayed past-epoch m0!
     let ProcessedMessage::StagedCommit(cst) =
@@ -1207,9 +1266,9 @@ fn export_and_validate_live_tla_trace() {
     else {
         panic!("expected commit");
     };
-    record(&mut trace, &members, &[None, None, Some(&cst)], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[None, None, Some(&cst)], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
     members[2].merge_staged_commit(*cst).unwrap();
-    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
 
     // Delayed past-epoch decrypt on Carol (epoch 0 message processed in epoch 1!)
     let ProcessedMessage::Application { plaintext, .. } =
@@ -1218,7 +1277,7 @@ fn export_and_validate_live_tla_trace() {
         panic!("expected delayed app");
     };
     assert_eq!(plaintext, b"t0");
-    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
 
     // 5. ReInit commit suspends the group cleanly on all 3 members!
     let reinit = Proposal::ReInit(ReInitProposal {
@@ -1231,11 +1290,11 @@ fn export_and_validate_live_tla_trace() {
         .create_commit(vec![reinit], false, vec![], false, Some(2000), &|_| None, &mut rng)
         .unwrap();
     let ri_wire = st_ri.commit_message.clone().unwrap();
-    record(&mut trace, &members, &[Some(&st_ri), None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[Some(&st_ri), None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
     winning_tree[2] = trace.last().unwrap().m[0].st_next_tree;
-    record(&mut trace, &members, &[Some(&st_ri), None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[Some(&st_ri), None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
     members[0].merge_staged_commit(st_ri).unwrap();
-    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+    record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
 
     for idx in [1usize, 2] {
         let ProcessedMessage::StagedCommit(st) =
@@ -1245,9 +1304,9 @@ fn export_and_validate_live_tla_trace() {
         };
         let mut st_arr = [None, None, None];
         st_arr[idx] = Some(&*st);
-        record(&mut trace, &members, &st_arr, winning_tree, &mut sr_counts, &mut prev_ep);
+        record(&mut trace, &members, &st_arr, winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
         members[idx].merge_staged_commit(*st).unwrap();
-        record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep);
+        record(&mut trace, &members, &[None, None, None], winning_tree, &mut sr_counts, &mut prev_ep, &mut delivered);
     }
 
     assert!(members.iter().all(|m| m.is_suspended()));
@@ -1266,7 +1325,7 @@ fn export_and_validate_live_tla_trace() {
             "------------------------- MODULE RmlsLiveTrace -------------------------\n\
              EXTENDS Integers, Sequences, FiniteSets, TLC\n\
              VARIABLES idx, epoch, revision, treeId, suspended, sentAppGen, recvHighGen,\n\
-                       recvConsumed, skippedKeys, pastConsumed, pendingCount,\n\
+                       recvConsumed, deliveredApp, skippedKeys, pastConsumed, pendingCount,\n\
                        selfRemoveIssued, selfRemoveEpoch, selfRemoveCount,\n\
                        stagedBaseEpoch, stagedBaseTree, stagedNextTree, stagedIsReinit, winningTree\n\
              \n\
@@ -1274,7 +1333,7 @@ fn export_and_validate_live_tla_trace() {
                   Members <- {0, 1, 2},\n\
                   MaxEpoch <- 2,\n\
                   MaxGen <- 2,\n\
-                  MaxSkipped <- 1,\n\
+                  MaxSkipped <- 64,\n\
                   MaxRev <- 20\n\
              \n\
              Trace == <<\n",
@@ -1289,6 +1348,7 @@ fn export_and_validate_live_tla_trace() {
             let sent_map = fmt_m_map(&|i| gs.m[i].sent_app.to_string());
             let rh_map = fmt_m_map(&|i| fmt_m_map(&|s| gs.m[i].recv_high[s].to_string()));
             let rc_map = fmt_m_map(&|i| fmt_m_map(&|s| fmt_set(&gs.m[i].recv_consumed[s])));
+            let da_map = fmt_m_map(&|i| fmt_m_map(&|s| fmt_set(&gs.m[i].delivered_app[s])));
             let sk_map = fmt_m_map(&|i| fmt_m_map(&|s| fmt_set(&gs.m[i].skipped[s])));
             let pc_map = fmt_m_map(&|i| {
                 format!(
@@ -1312,7 +1372,7 @@ fn export_and_validate_live_tla_trace() {
             );
             tla.push_str(&format!(
                 "  [ep |-> {ep_map}, rev |-> {rev_map}, tid |-> {tree_map}, susp |-> {susp_map},\n\
-                   sent |-> {sent_map}, rh |-> {rh_map}, rc |-> {rc_map}, sk |-> {sk_map},\n\
+                   sent |-> {sent_map}, rh |-> {rh_map}, rc |-> {rc_map}, da |-> {da_map}, sk |-> {sk_map},\n\
                    pc |-> {pc_map}, pend |-> {pend_map}, sri |-> {sri_map}, sre |-> {sre_map},\n\
                    src |-> {src_map}, sbe |-> {sbe_map}, sbt |-> {sbt_map}, snt |-> {snt_map},\n\
                    st_ri |-> {sri_st_map}, wt |-> {wt_map}]{comma}\n"
@@ -1322,7 +1382,7 @@ fn export_and_validate_live_tla_trace() {
             ">>\n\
              Assign(t) ==\n\
                /\\ epoch = t.ep /\\ revision = t.rev /\\ treeId = t.tid /\\ suspended = t.susp\n\
-               /\\ sentAppGen = t.sent /\\ recvHighGen = t.rh /\\ recvConsumed = t.rc /\\ skippedKeys = t.sk\n\
+               /\\ sentAppGen = t.sent /\\ recvHighGen = t.rh /\\ recvConsumed = t.rc /\\ deliveredApp = t.da /\\ skippedKeys = t.sk\n\
                /\\ pastConsumed = t.pc /\\ pendingCount = t.pend /\\ selfRemoveIssued = t.sri\n\
                /\\ selfRemoveEpoch = t.sre /\\ selfRemoveCount = t.src\n\
                /\\ stagedBaseEpoch = t.sbe /\\ stagedBaseTree = t.sbt /\\ stagedNextTree = t.snt\n\
@@ -1330,7 +1390,7 @@ fn export_and_validate_live_tla_trace() {
              \n\
              AssignPrime(t) ==\n\
                /\\ epoch' = t.ep /\\ revision' = t.rev /\\ treeId' = t.tid /\\ suspended' = t.susp\n\
-               /\\ sentAppGen' = t.sent /\\ recvHighGen' = t.rh /\\ recvConsumed' = t.rc /\\ skippedKeys' = t.sk\n\
+               /\\ sentAppGen' = t.sent /\\ recvHighGen' = t.rh /\\ recvConsumed' = t.rc /\\ deliveredApp' = t.da /\\ skippedKeys' = t.sk\n\
                /\\ pastConsumed' = t.pc /\\ pendingCount' = t.pend /\\ selfRemoveIssued' = t.sri\n\
                /\\ selfRemoveEpoch' = t.sre /\\ selfRemoveCount' = t.src\n\
                /\\ stagedBaseEpoch' = t.sbe /\\ stagedBaseTree' = t.sbt /\\ stagedNextTree' = t.snt\n\
@@ -1341,7 +1401,7 @@ fn export_and_validate_live_tla_trace() {
              Spec == Init /\\ [][Next]_<<idx, G!vars>>\n\
              TraceInvariants ==\n\
                /\\ G!TypeOK /\\ G!OwnRatchetNoSkipped /\\ G!SkippedDisjointConsumed\n\
-               /\\ G!ConsumedBoundedBySent /\\ G!SelfRemoveEpochBound\n\
+               /\\ G!ConsumedBoundedBySent /\\ G!ConsumedEqualsDelivered /\\ G!SelfRemoveEpochBound\n\
                /\\ G!SelfRemoveAtMostOncePerEpoch /\\ G!SelfRemoveSurvivesClear /\\ G!ForkConvergence\n\
                /\\ ((idx = Len(Trace)) => (epoch[0] = epoch[1] /\\ epoch[1] = epoch[2] /\\ treeId[0] = treeId[1] /\\ treeId[1] = treeId[2] /\\ suspended[0] /\\ suspended[1] /\\ suspended[2]))\n\
              RefinementStep == [][G!Next \\/ UNCHANGED G!vars]_G!vars\n\

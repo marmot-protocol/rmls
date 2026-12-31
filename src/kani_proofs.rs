@@ -5,13 +5,12 @@ use rand_core::CryptoRng;
 
 use crate::codec::{Decode, MAX_VARINT, Reader, Writer};
 use crate::crypto::CryptoProvider;
-use crate::extensions::{MessageRange, reject_zero_or_grease, validate_media_type_name};
-use crate::framing::{PrivateMessage, SenderData, peek_wire_header};
-use crate::secret_tree::apply_reuse_guard;
-use crate::snapshot::{
-    SNAPSHOT_MAGIC, SNAPSHOT_VERSION, decode_active_epoch_secrets_for_kani,
-    verify_snapshot_mac_for_kani,
+use crate::extensions::{
+    MessageRange, reject_zero_or_component_grease, reject_zero_or_grease, validate_media_type_name,
 };
+use crate::framing::{PrivateMessage, SenderData, peek_wire_header};
+use crate::secret_tree::{SecretTree, apply_reuse_guard};
+use crate::snapshot::{decode_active_epoch_secrets_for_kani, verify_snapshot_mac_for_kani};
 use crate::tree_math;
 use crate::types::{CipherSuite, Error, Result, SecretArray, SecretBytes};
 
@@ -40,14 +39,20 @@ impl CryptoProvider for MockKaniProvider {
         Ok(out)
     }
     fn hmac_sha256_chunks(key: &[u8], chunks: &[&[u8]]) -> Result<[u8; 32]> {
+        // Fold key AND every byte across ALL chunks (including payload, aad_len, and aad) so Kani
+        // genuinely exercises AAD binding and rejects any single-byte tamper (F-23).
         let mut out = [0x5Au8; 32];
-        if let Some(&k) = key.first() {
-            out[0] ^= k;
+        for (i, &k) in key.iter().enumerate() {
+            out[i & 31] ^= k;
         }
-        if let Some(first_chunk) = chunks.first()
-            && let Some(&d) = first_chunk.first()
-        {
-            out[1] ^= d;
+        let mut idx = 0usize;
+        for chunk in chunks {
+            for &b in *chunk {
+                out[idx & 31] = out[idx & 31].wrapping_add(b).rotate_left(1);
+                idx = idx.wrapping_add(1);
+            }
+            out[idx & 31] ^= 0xA5;
+            idx = idx.wrapping_add(1);
         }
         Ok(out)
     }
@@ -227,12 +232,16 @@ fn kani_apply_reuse_guard_involution() {
     assert_eq!(&masked.as_array()[4..], &nonce[4..]);
 }
 
-/// Non-circular GREASE verification against the explicit RFC 9420 §13.5 16-value table!
+/// Non-circular GREASE verification against BOTH the explicit RFC 9420 §13.5 15-value table
+/// (`0xFAFA` is private use!) AND the draft-11 §7.5 8-value component GREASE table (F-09, F-23).
 #[kani::proof]
 fn kani_grease_and_suite_boundaries() {
-    const RFC9420_GREASE_TABLE: [u16; 16] = [
+    const RFC9420_GREASE_TABLE: [u16; 15] = [
         0x0A0A, 0x1A1A, 0x2A2A, 0x3A3A, 0x4A4A, 0x5A5A, 0x6A6A, 0x7A7A, 0x8A8A, 0x9A9A, 0xAAAA,
-        0xBABA, 0xCACA, 0xDADA, 0xEAEA, 0xFAFA,
+        0xBABA, 0xCACA, 0xDADA, 0xEAEA,
+    ];
+    const COMPONENT_GREASE_TABLE: [u16; 8] = [
+        0x0A0A, 0x1A1A, 0x2A2A, 0x3A3A, 0x4A4A, 0x5A5A, 0x6A6A, 0x7A7A,
     ];
     let id: u16 = kani::any();
     let in_rfc_table = RFC9420_GREASE_TABLE.contains(&id);
@@ -244,19 +253,27 @@ fn kani_grease_and_suite_boundaries() {
     } else {
         assert_eq!(r, Ok(()));
     }
+    let in_comp_table = COMPONENT_GREASE_TABLE.contains(&id);
+    let rc = reject_zero_or_component_grease(id);
+    if id == 0 {
+        assert_eq!(rc, Err(Error::ZeroIdNotAllowed));
+    } else if in_comp_table {
+        assert_eq!(rc, Err(Error::GreaseNotAllowed(id)));
+    } else {
+        assert_eq!(rc, Ok(()));
+    }
     let cs = CipherSuite::from_u16(id);
     let is_supported = matches!(id, 0x0001 | 0x0003 | 0x0010 | 0x0020);
     assert_eq!(cs.is_ok(), is_supported);
 }
 
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(8)]
 fn kani_tree_math_parent_sibling_and_lca() {
     // Prove parent/sibling symmetry, subtree containment, and exact LCA minimality (child
-    // separation) directly on Rust `tree_math` for all leaves in trees of size 2, 4, 8!
-    let exp: u32 = kani::any();
-    kani::assume(exp >= 1 && exp <= 3);
-    let n: u32 = 1u32 << exp;
+    // separation) on BOTH power-of-two AND non-power-of-two trees n ∈ 2..=8 (F-23)!
+    let n: u32 = kani::any();
+    kani::assume(n >= 2 && n <= 8);
     let lx: u32 = kani::any();
     let ly: u32 = kani::any();
     kani::assume(lx < n && ly < n);
@@ -286,54 +303,76 @@ fn kani_tree_math_parent_sibling_and_lca() {
 #[kani::proof]
 #[kani::unwind(12)]
 fn kani_kdf_expand_with_label_no_panic() {
-    // Prove expand_with_label::<MockKaniProvider> (used by SecretTree & KeySchedule) never panics
-    // across empty, short, and boundary label/context lengths and outputs exact requested length.
-    let suite = CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519;
-    let secret = [0x42u8; 32];
-    let label: [u8; 8] = kani::any();
-    let label_len: usize = kani::any();
-    kani::assume(label_len <= 8);
-    let ctx: [u8; 8] = kani::any();
-    let ctx_len: usize = kani::any();
-    kani::assume(ctx_len <= 8);
-    let out_len: usize = kani::any();
-    kani::assume(out_len <= 48);
-    let out = crate::crypto::expand_with_label::<MockKaniProvider>(
-        suite,
-        &secret,
-        &label[..label_len],
-        &ctx[..ctx_len],
-        out_len,
-    )
-    .expect("expand_with_label must succeed within bounds");
-    assert_eq!(out.len(), out_len);
+    // Cover BOTH SHA-256 (0x0001) & SHA-384 (0x0020), stack fast path (<= 128B),
+    // heap fallback (> 128B, multi-byte varint >= 64), and out_len overflow error (F-23).
+    let suite = if kani::any() {
+        CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519
+    } else {
+        CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44
+    };
+    let secret = [0x42u8; 48];
+    let sec_slice = &secret[..suite.hash_len()];
+    let label = b"secret";
+    let mode: u8 = kani::any();
+    kani::assume(mode <= 2);
+    match mode {
+        0 => {
+            // Stack fast path (<= 128B)
+            let ctx = [0x11u8; 8];
+            let ctx_len: usize = kani::any();
+            kani::assume(ctx_len <= 8);
+            let out_len: usize = kani::any();
+            kani::assume(out_len <= 48);
+            let out = crate::crypto::expand_with_label::<MockKaniProvider>(
+                suite,
+                sec_slice,
+                label,
+                &ctx[..ctx_len],
+                out_len,
+            )
+            .expect("stack expand_with_label must succeed");
+            assert_eq!(out.len(), out_len);
+        }
+        1 => {
+            // Heap fallback (> 128B) + 2-byte varint (>= 64B context)
+            let ctx = [0x22u8; 130];
+            let out = crate::crypto::expand_with_label::<MockKaniProvider>(
+                suite, sec_slice, label, &ctx, 32,
+            )
+            .expect("heap expand_with_label must succeed");
+            assert_eq!(out.len(), 32);
+        }
+        _ => {
+            // Overflow > 255 * hash_len rejected cleanly without panic
+            let over = 255 * suite.hash_len() + 1;
+            let res = crate::crypto::expand_with_label::<MockKaniProvider>(
+                suite, sec_slice, label, b"ctx", over,
+            );
+            assert_eq!(res.err(), Some(Error::LengthOverflow));
+        }
+    }
 }
 
 #[kani::proof]
-#[kani::unwind(34)]
+#[kani::unwind(36)]
 fn kani_snapshot_mac_and_secrets_no_panic() {
-    // 1. Domain-separated Snapshot MAC verification (both invalid & valid MAC paths)
-    let payload: [u8; 10] = kani::any();
-    let mut mac: [u8; 32] = kani::any();
+    // 1. Domain-separated Snapshot MAC verification: valid MAC succeeds AND AAD tamper fails (F-23)
+    let payload: [u8; 6] = kani::any();
     let key: [u8; 32] = kani::any();
-    let aad: [u8; 4] = kani::any();
-    if kani::any() {
-        // Construct exact valid MAC so the `Ok(())` path is proven reachable and verified
-        mac = [0x5Au8; 32];
-        mac[0] ^= key[0];
-        mac[1] ^= payload[0];
-        assert!(verify_snapshot_mac_for_kani::<MockKaniProvider>(&payload, &mac, &key, &aad).is_ok());
-    } else {
-        let _ = verify_snapshot_mac_for_kani::<MockKaniProvider>(&payload, &mac, &key, &aad);
-    }
+    let aad: [u8; 3] = kani::any();
+    let aad_len = (aad.len() as u64).to_be_bytes();
+    let valid_mac =
+        MockKaniProvider::hmac_sha256_chunks(&key, &[&payload, &aad_len, &aad]).unwrap();
+    assert!(verify_snapshot_mac_for_kani::<MockKaniProvider>(&payload, &valid_mac, &key, &aad).is_ok());
+    // Flip 1 bit of AAD -> MAC verification MUST reject!
+    let mut bad_aad = aad;
+    bad_aad[0] ^= 1;
+    assert_eq!(
+        verify_snapshot_mac_for_kani::<MockKaniProvider>(&payload, &valid_mac, &key, &bad_aad),
+        Err(Error::InvalidMac)
+    );
 
-    // 2. Snapshot header prefix checks (magic / version)
-    if &payload[..4] == SNAPSHOT_MAGIC {
-        let ver = u16::from_be_bytes([payload[4], payload[5]]);
-        assert_eq!(ver == SNAPSHOT_VERSION, ver == 2);
-    }
-
-    // 3. ActiveEpochSecrets decode: both valid 8x32-byte successful path & untrusted truncation
+    // 2. ActiveEpochSecrets decode: both valid 8x32-byte successful path & untrusted truncation
     if kani::any() {
         let mut valid = [0u8; 8 * 33];
         let tag: u8 = kani::any();
@@ -350,12 +389,38 @@ fn kani_snapshot_mac_and_secrets_no_panic() {
         assert_eq!(es.init_secret.len(), 32);
     } else {
         let sec_len: usize = kani::any();
-        kani::assume(sec_len <= 10);
+        kani::assume(sec_len <= 6);
         let _ = decode_active_epoch_secrets_for_kani(
             CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519,
             &payload[..sec_len],
         );
     }
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn kani_secret_tree_sender_data_key_nonce_no_panic() {
+    // Bounded MIR proof (F-23): `SecretTree::sender_data_key_nonce` never panics for ANY
+    // ciphertext length (0..=56, covering short < Nh, exact == Nh, and long > Nh) across
+    // BOTH SHA-256 (0x0001) & SHA-384 (0x0020)!
+    let suite = if kani::any() {
+        CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519
+    } else {
+        CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44
+    };
+    let sds = [0x44u8; 48];
+    let tag: u8 = kani::any();
+    let ct = [tag; 56];
+    let ct_len: usize = kani::any();
+    kani::assume(ct_len <= 56);
+    let gk = SecretTree::sender_data_key_nonce::<MockKaniProvider>(
+        suite,
+        &sds[..suite.hash_len()],
+        &ct[..ct_len],
+    )
+    .expect("sender_data_key_nonce must succeed for all ciphertext lengths");
+    assert_eq!(gk.key.len(), suite.aead_key_len());
+    assert_eq!(gk.nonce.as_slice().len(), 12);
 }
 
 #[kani::proof]

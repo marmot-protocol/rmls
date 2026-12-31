@@ -14,7 +14,7 @@ lean -DwarningAsError=true formal/lean/Codec.lean
 lean -DwarningAsError=true formal/lean/Protocol.lean
 {
     cat formal/lean/TreeMath.lean
-    printf '\n#print axioms RmlsTreeMath.truncation_eliminates_ghost_parents\n#print axioms RmlsTreeMath.tree_invariants_all_1_to_32\n'
+    printf '\n#print axioms RmlsTreeMath.truncation_eliminates_ghost_parents\n#print axioms RmlsTreeMath.isValidWireTree_rejects_trailing_blank\n#print axioms RmlsTreeMath.isValidWireTree_requires_nonempty_right_half\n#print axioms RmlsTreeMath.tree_invariants_all_1_to_32\n'
 } > "$WORK_DIR/check_ax_tree.lean"
 {
     cat formal/lean/Codec.lean
@@ -103,8 +103,8 @@ check_tlc_mutant() {
         exit 1
     fi
 }
-check_tlc_mutant "padding" formal/tla/RmlsGroupMutant.cfg formal/tla/RmlsGroupMutant.tla "Invariant ConsumedBoundedBySent is violated"
-check_tlc_mutant "selfremove" formal/tla/RmlsGroupMutantSelfRemove.cfg formal/tla/RmlsGroupMutantSelfRemove.tla "Invariant SelfRemoveSurvivesClear is violated"
+check_tlc_mutant "padding" formal/tla/RmlsGroupMutant.cfg formal/tla/RmlsGroupMutant.tla "Invariant ConsumedEqualsDelivered is violated"
+check_tlc_mutant "selfremove" formal/tla/RmlsGroupMutantSelfRemove.cfg formal/tla/RmlsGroupMutantSelfRemove.tla "Invariant SelfRemoveAtMostOncePerEpoch is violated"
 check_tlc_mutant "stalemerge" formal/tla/RmlsMultiMemberDSMutant.cfg formal/tla/RmlsMultiMemberDSMutant.tla "Invariant SingleWinningTreePerEpoch is violated"
 check_tlc_mutant "cas" formal/tla/RmlsMultiGroupSnapshotMutant.cfg formal/tla/RmlsMultiGroupSnapshotMutant.tla "Invariant NoNonceReuseAcrossCrash is violated"
 echo "PASS: TLC specifically caught all 4 injected mutations (NonzeroPadding burn, SelfRemove clear, stale merge fork, missing CAS nonce reuse)."

@@ -238,10 +238,6 @@ impl<const N: usize> Drop for SecretArray<N> {
     fn drop(&mut self) {
         #[cfg(not(kani))]
         self.inner.zeroize();
-        #[cfg(kani)]
-        for b in &mut self.inner {
-            *b = 0;
-        }
     }
 }
 

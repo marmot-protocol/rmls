@@ -638,14 +638,16 @@ def filteredCopath (t : RTree) (sender : Path) : List Path :=
     | some sub => !(resolution sub).isEmpty
     | none => false
 
-/-- Universal Theorem 5c (Filtered Direct/Copath Coverage):
+/-- Universal Theorem 5c (Filtered Direct/Copath Coverage + Owned-Key Delivery, F-22):
     In ANY full binary tree `t` of ANY depth `d`, for EVERY sender `s` and EVERY present peer
-    `q ≠ s`, the unique copath root `cp` covering `q` survives filtering into `filteredCopath t s`
-    AND its subtree resolution delivers a key owned by `q`! -/
+    `q ≠ s`, there exists a covering copath root `cp ∈ filteredCopath t s` with `isPrefix cp q = true`
+    whose subtree `sub` resolves to a node `r ∈ resolution sub` whose HPKE key `q` ACTUALLY OWNS! -/
 theorem filtered_copath_covers_every_present_peer (d : Nat) :
     ∀ (t : RTree) (s q : Path),
       rFullDepth d t → s.length = d → q.length = d → q ≠ s → leafPresent t q = true →
-      ∃ cp ∈ filteredCopath t s, isPrefix cp q = true := by
+      ∃ cp ∈ filteredCopath t s, isPrefix cp q = true ∧
+        ∃ sub, subtreeAt t cp = some sub ∧
+          ∃ r ∈ resolution sub, ownsKey sub (q.drop cp.length) r := by
   induction d with
   | zero =>
     intro t s q _ hs hq hne _
@@ -674,16 +676,18 @@ theorem filtered_copath_covers_every_present_peer (d : Nat) :
             have hne' : qrest ≠ srest := fun heq => hne (by subst heq; rfl)
             cases qb
             · simp [leafPresent] at hpres
-              rcases ih l srest qrest hfl hsr hqr hne' hpres with ⟨cp, hcp_mem, hcp_pref⟩
-              refine ⟨false :: cp, ?_, by simp [isPrefix, hcp_pref]⟩
+              rcases ih l srest qrest hfl hsr hqr hne' hpres with
+                ⟨cp, hcp_mem, hcp_pref, sub, hsub, rn, hrn, hown⟩
+              refine ⟨false :: cp, ?_, by simp [isPrefix, hcp_pref], sub, by simpa [subtreeAt] using hsub, rn, hrn, by simpa using hown⟩
               simp only [filteredCopath, List.mem_filter] at hcp_mem ⊢
               rcases hcp_mem with ⟨hcp_in, hcp_nonempty⟩
               refine ⟨?_, by simpa [subtreeAt] using hcp_nonempty⟩
               simp only [copathRoots, List.mem_cons, List.mem_map]
               exact Or.inr ⟨cp, hcp_in, rfl⟩
             · simp [leafPresent] at hpres
-              rcases ih r srest qrest hfr hsr hqr hne' hpres with ⟨cp, hcp_mem, hcp_pref⟩
-              refine ⟨true :: cp, ?_, by simp [isPrefix, hcp_pref]⟩
+              rcases ih r srest qrest hfr hsr hqr hne' hpres with
+                ⟨cp, hcp_mem, hcp_pref, sub, hsub, rn, hrn, hown⟩
+              refine ⟨true :: cp, ?_, by simp [isPrefix, hcp_pref], sub, by simpa [subtreeAt] using hsub, rn, hrn, by simpa using hown⟩
               simp only [filteredCopath, List.mem_filter] at hcp_mem ⊢
               rcases hcp_mem with ⟨hcp_in, hcp_nonempty⟩
               refine ⟨?_, by simpa [subtreeAt] using hcp_nonempty⟩
@@ -692,24 +696,25 @@ theorem filtered_copath_covers_every_present_peer (d : Nat) :
           · -- `qb = !sb`, so `[!sb]` is the covering copath root and its subtree contains present leaf `qrest`!
             have hqb : qb = !sb := by cases sb <;> cases qb <;> simp_all
             subst hqb
-            refine ⟨[!sb], ?_, by simp [isPrefix]⟩
-            simp only [filteredCopath, copathRoots, List.mem_filter, List.mem_cons]
-            refine ⟨Or.inl trivial, ?_⟩
             cases sb
             · simp [leafPresent] at hpres
-              rcases resolution_delivers_to_owned_key k r qrest hfr hqr hpres with ⟨rn, hrn, _⟩
+              rcases resolution_delivers_to_owned_key k r qrest hfr hqr hpres with ⟨rn, hrn, hown⟩
               have hne_res : (resolution r).isEmpty = false := by
                 cases hres : resolution r with
                 | nil => rw [hres] at hrn; cases hrn
                 | cons _ _ => rfl
-              simp [subtreeAt, hne_res]
+              refine ⟨[true], ?_, by simp [isPrefix], r, by simp [subtreeAt], rn, hrn, by simpa using hown⟩
+              simp only [filteredCopath, copathRoots, List.mem_filter, List.mem_cons]
+              exact ⟨Or.inl rfl, by simp [subtreeAt, hne_res]⟩
             · simp [leafPresent] at hpres
-              rcases resolution_delivers_to_owned_key k l qrest hfl hqr hpres with ⟨rn, hrn, _⟩
+              rcases resolution_delivers_to_owned_key k l qrest hfl hqr hpres with ⟨rn, hrn, hown⟩
               have hne_res : (resolution l).isEmpty = false := by
                 cases hres : resolution l with
                 | nil => rw [hres] at hrn; cases hrn
                 | cons _ _ => rfl
-              simp [subtreeAt, hne_res]
+              refine ⟨[false], ?_, by simp [isPrefix], l, by simp [subtreeAt], rn, hrn, by simpa using hown⟩
+              simp only [filteredCopath, copathRoots, List.mem_filter, List.mem_cons]
+              exact ⟨Or.inl rfl, by simp [subtreeAt, hne_res]⟩
 
 /-- Universal Theorem 5d (Blank-Leaf Exclusion):
     In ANY unmerged-valid `RatchetTree` of ANY depth `d : Nat`, NO blank leaf `q`

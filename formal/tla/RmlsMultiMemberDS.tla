@@ -16,7 +16,8 @@ CONSTANTS
 VARIABLES
     epoch,          \* [Members -> 0..MaxEpoch]
     treeId,         \* [Members -> Nat]
-    active,         \* [Members -> BOOLEAN] (whether member is currently in group)
+    active,         \* [Members -> BOOLEAN] (DS-confirmed member in group)
+    speculativeExt, \* [Members -> BOOLEAN] (local live Group returned by join_by_external_commit awaiting DS, F-07)
     stagedPool,     \* [Members -> SUBSET [baseEp, baseTree, nextTree, removed]] (max 2)
     extPending,     \* [Members -> BOOLEAN] (outsider created an ExternalCommit awaiting DS)
     extBaseEp,      \* [Members -> 0..MaxEpoch]
@@ -26,13 +27,14 @@ VARIABLES
     dsRoster,       \* [0..MaxEpoch -> SUBSET Members]
     nextTreeSeq     \* Nat: fresh unique treeId generator
 
-vars == <<epoch, treeId, active, stagedPool, extPending, extBaseEp, extNextTree,
+vars == <<epoch, treeId, active, speculativeExt, stagedPool, extPending, extBaseEp, extNextTree,
           dsAccepted, dsTree, dsRoster, nextTreeSeq>>
 
 Init ==
     /\ epoch = [m \in Members |-> 0]
     /\ treeId = [m \in Members |-> 1]
     /\ active = [m \in Members |-> (m \in {0, 1})] \* Member 2 starts outside (can ExternalCommit!)
+    /\ speculativeExt = [m \in Members |-> FALSE]
     /\ stagedPool = [m \in Members |-> {}]
     /\ extPending = [m \in Members |-> FALSE]
     /\ extBaseEp = [m \in Members |-> 0]
@@ -55,7 +57,7 @@ StageLocalCommit(m, victim) ==
                    removed |-> IF victim = -1 THEN {} ELSE {victim}]
        IN  stagedPool' = [stagedPool EXCEPT ![m] = @ \cup {rec}]
     /\ nextTreeSeq' = nextTreeSeq + 1
-    /\ UNCHANGED <<epoch, treeId, active, extPending, extBaseEp, extNextTree,
+    /\ UNCHANGED <<epoch, treeId, active, speculativeExt, extPending, extBaseEp, extNextTree,
                    dsAccepted, dsTree, dsRoster>>
 
 (* DS accepts one of member m's staged commits as the canonical commit for epoch+1 *)
@@ -71,10 +73,12 @@ DsAcceptMemberCommit(m) ==
                /\ dsAccepted' = [dsAccepted EXCEPT ![nextE] = TRUE]
                /\ dsTree' = [dsTree EXCEPT ![nextE] = c.nextTree]
                /\ dsRoster' = [dsRoster EXCEPT ![nextE] = dsRoster[baseE] \ c.removed]
-        /\ UNCHANGED <<epoch, treeId, active, stagedPool, extPending, extBaseEp, extNextTree,
+        /\ UNCHANGED <<epoch, treeId, active, speculativeExt, stagedPool, extPending, extBaseEp, extNextTree,
                        nextTreeSeq>>
 
-(* Outsider prepares an ExternalCommit on baseE (may WIN or LOSE the race at DS!) *)
+(* Outsider executes `join_by_external_commit` on baseE, producing a local SPECULATIVE live Group
+   (`speculativeExt[joiner] = TRUE`, NOT yet DS-confirmed `active`). Host MUST hold speculative
+   state separate until DS confirms or rejects it (F-07)! *)
 StageExternalCommit(joiner, baseE) ==
     /\ baseE \in 0..(MaxEpoch - 1)
     /\ dsAccepted[baseE] = TRUE
@@ -82,14 +86,16 @@ StageExternalCommit(joiner, baseE) ==
     /\ active[joiner] = FALSE
     /\ extPending[joiner] = FALSE
     /\ extPending' = [extPending EXCEPT ![joiner] = TRUE]
+    /\ speculativeExt' = [speculativeExt EXCEPT ![joiner] = TRUE]
     /\ extBaseEp' = [extBaseEp EXCEPT ![joiner] = baseE]
     /\ extNextTree' = [extNextTree EXCEPT ![joiner] = nextTreeSeq]
     /\ nextTreeSeq' = nextTreeSeq + 1
     /\ UNCHANGED <<epoch, treeId, active, stagedPool, dsAccepted, dsTree, dsRoster>>
 
-(* DS accepts joiner's pending ExternalCommit (WINNING ExternalCommit) *)
+(* DS accepts joiner's pending ExternalCommit -> speculative Group becomes DS-confirmed `active`! *)
 DsAcceptExternalCommit(joiner) ==
     /\ extPending[joiner] = TRUE
+    /\ speculativeExt[joiner] = TRUE
     /\ LET baseE == extBaseEp[joiner]
            nextE == baseE + 1
        IN  /\ dsAccepted[baseE] = TRUE
@@ -101,14 +107,16 @@ DsAcceptExternalCommit(joiner) ==
            /\ epoch' = [epoch EXCEPT ![joiner] = nextE]
            /\ treeId' = [treeId EXCEPT ![joiner] = extNextTree[joiner]]
            /\ active' = [active EXCEPT ![joiner] = TRUE]
+           /\ speculativeExt' = [speculativeExt EXCEPT ![joiner] = FALSE]
            /\ extPending' = [extPending EXCEPT ![joiner] = FALSE]
     /\ UNCHANGED <<stagedPool, extBaseEp, extNextTree, nextTreeSeq>>
 
-(* DS rejects a LOSING ExternalCommit because another commit already finalized baseE + 1 *)
+(* DS rejects a LOSING ExternalCommit -> host discards speculative Group without merging! *)
 RejectLosingExternalCommit(joiner) ==
     /\ extPending[joiner] = TRUE
     /\ dsAccepted[extBaseEp[joiner] + 1] = TRUE
     /\ extPending' = [extPending EXCEPT ![joiner] = FALSE]
+    /\ speculativeExt' = [speculativeExt EXCEPT ![joiner] = FALSE]
     /\ UNCHANGED <<epoch, treeId, active, stagedPool, extBaseEp, extNextTree,
                    dsAccepted, dsTree, dsRoster, nextTreeSeq>>
 
@@ -126,7 +134,7 @@ MergeOwnAcceptedCommit(m) ==
                /\ treeId' = [treeId EXCEPT ![m] = dsTree[nextE]]
                /\ active' = [active EXCEPT ![m] = (m \in dsRoster[nextE])]
                /\ stagedPool' = [stagedPool EXCEPT ![m] = @ \ {c}]
-    /\ UNCHANGED <<extPending, extBaseEp, extNextTree, dsAccepted, dsTree, dsRoster, nextTreeSeq>>
+    /\ UNCHANGED <<speculativeExt, extPending, extBaseEp, extNextTree, dsAccepted, dsTree, dsRoster, nextTreeSeq>>
 
 (* Member receives and adopts DS's canonical commit for epoch[m] + 1 (leaving old staged commits stale!) *)
 ReceiveDsCommit(m) ==
@@ -137,7 +145,7 @@ ReceiveDsCommit(m) ==
            /\ epoch' = [epoch EXCEPT ![m] = nextE]
            /\ treeId' = [treeId EXCEPT ![m] = dsTree[nextE]]
            /\ active' = [active EXCEPT ![m] = (m \in dsRoster[nextE])]
-    /\ UNCHANGED <<stagedPool, extPending, extBaseEp, extNextTree,
+    /\ UNCHANGED <<speculativeExt, stagedPool, extPending, extBaseEp, extNextTree,
                    dsAccepted, dsTree, dsRoster, nextTreeSeq>>
 
 (* Member rejects & discards any STALE staged commit whose base state no longer matches `self` *)
@@ -145,7 +153,7 @@ RejectStaleStagedMerge(m) ==
     \E c \in stagedPool[m] :
         /\ (c.baseEp # epoch[m] \/ c.baseTree # treeId[m])
         /\ stagedPool' = [stagedPool EXCEPT ![m] = @ \ {c}]
-        /\ UNCHANGED <<epoch, treeId, active, extPending, extBaseEp, extNextTree,
+        /\ UNCHANGED <<epoch, treeId, active, speculativeExt, extPending, extBaseEp, extNextTree,
                        dsAccepted, dsTree, dsRoster, nextTreeSeq>>
 
 Next ==
@@ -173,6 +181,10 @@ ActiveMembersMatchDS ==
     \A m \in Members :
         (active[m] /\ epoch[m] >= 1) =>
             (dsAccepted[epoch[m]] /\ treeId[m] = dsTree[epoch[m]] /\ m \in dsRoster[epoch[m]])
+
+(* Speculative ExternalCommit state NEVER overlaps DS-confirmed active membership (F-07) *)
+SpeculativeExternalIsolated ==
+    \A m \in Members : speculativeExt[m] => (~active[m] /\ extPending[m])
 
 (* Epoch is strictly monotonic for every member *)
 EpochMonotonic ==

@@ -13,7 +13,7 @@ MutatedStaleMerge(m) ==
         /\ epoch' = [epoch EXCEPT ![m] = c.baseEp + 1]
         /\ treeId' = [treeId EXCEPT ![m] = c.nextTree]
         /\ stagedPool' = [stagedPool EXCEPT ![m] = @ \ {c}]
-    /\ UNCHANGED <<active, extPending, extBaseEp, extNextTree,
+    /\ UNCHANGED <<active, speculativeExt, extPending, extBaseEp, extNextTree,
                    dsAccepted, dsTree, dsRoster, nextTreeSeq>>
 
 MutantNext ==

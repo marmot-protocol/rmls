@@ -29,6 +29,7 @@ VARIABLES
     sentAppGen,       \* [Members -> 0..MaxGen]
     recvHighGen,      \* [Members -> [Members -> 0..MaxGen]]
     recvConsumed,     \* [Members -> [Members -> SUBSET (0..(MaxGen-1))]]
+    deliveredApp,     \* [Members -> [Members -> SUBSET (0..(MaxGen-1))]] ghost: genuinely delivered gens
     skippedKeys,      \* [Members -> [Members -> SUBSET (0..(MaxGen-1))]]
     pastConsumed,     \* [Members -> [0..MaxEpoch -> [Members -> SUBSET (0..(MaxGen-1))]]]
     pendingCount,     \* [Members -> 0..2]
@@ -42,7 +43,7 @@ VARIABLES
     winningTree       \* [0..MaxEpoch -> Nat] (0 = undecided for future epoch)
 
 vars == <<epoch, revision, treeId, suspended, sentAppGen, recvHighGen, recvConsumed,
-          skippedKeys, pastConsumed, pendingCount, selfRemoveIssued, selfRemoveEpoch,
+          deliveredApp, skippedKeys, pastConsumed, pendingCount, selfRemoveIssued, selfRemoveEpoch,
           selfRemoveCount, stagedBaseEpoch, stagedBaseTree, stagedNextTree, stagedIsReinit,
           winningTree>>
 
@@ -56,6 +57,7 @@ Init ==
     /\ sentAppGen = [m \in Members |-> 0]
     /\ recvHighGen = [m \in Members |-> [s \in Members |-> 0]]
     /\ recvConsumed = [m \in Members |-> [s \in Members |-> {}]]
+    /\ deliveredApp = [m \in Members |-> [s \in Members |-> {}]]
     /\ skippedKeys = [m \in Members |-> [s \in Members |-> {}]]
     /\ pastConsumed = [m \in Members |-> [e \in 0..MaxEpoch |-> [s \in Members |-> {}]]]
     /\ pendingCount = [m \in Members |-> 0]
@@ -82,7 +84,7 @@ SendApp(m) ==
     /\ sentAppGen[m] < MaxGen
     /\ sentAppGen' = [sentAppGen EXCEPT ![m] = @ + 1]
     /\ revision' = [revision EXCEPT ![m] = @ + 1]
-    /\ UNCHANGED <<epoch, treeId, suspended, recvHighGen, recvConsumed, skippedKeys,
+    /\ UNCHANGED <<epoch, treeId, suspended, recvHighGen, recvConsumed, deliveredApp, skippedKeys,
                    pastConsumed, pendingCount, selfRemoveIssued, selfRemoveEpoch,
                    selfRemoveCount, stagedBaseEpoch, stagedBaseTree, stagedNextTree,
                    stagedIsReinit, winningTree>>
@@ -103,11 +105,13 @@ RecvAppValid(m, s, g) ==
            IN  /\ recvHighGen' = [recvHighGen EXCEPT ![m][s] = g + 1]
                /\ skippedKeys' = [skippedKeys EXCEPT ![m][s] = evicted]
                /\ recvConsumed' = [recvConsumed EXCEPT ![m][s] = @ \cup {g}]
+               /\ deliveredApp' = [deliveredApp EXCEPT ![m][s] = @ \cup {g}]
                /\ revision' = [revision EXCEPT ![m] = @ + 1]
        ELSE
            /\ g \in skippedKeys[m][s]
            /\ skippedKeys' = [skippedKeys EXCEPT ![m][s] = @ \ {g}]
            /\ recvConsumed' = [recvConsumed EXCEPT ![m][s] = @ \cup {g}]
+           /\ deliveredApp' = [deliveredApp EXCEPT ![m][s] = @ \cup {g}]
            /\ revision' = [revision EXCEPT ![m] = @ + 1]
            /\ UNCHANGED recvHighGen
     /\ UNCHANGED <<epoch, treeId, suspended, sentAppGen, pastConsumed, pendingCount,
@@ -123,7 +127,7 @@ RecvDelayedPastEpoch(m, e, s, g) ==
     /\ g \notin pastConsumed[m][e][s]
     /\ pastConsumed' = [pastConsumed EXCEPT ![m][e][s] = @ \cup {g}]
     /\ revision' = [revision EXCEPT ![m] = @ + 1]
-    /\ UNCHANGED <<epoch, treeId, suspended, sentAppGen, recvHighGen, recvConsumed,
+    /\ UNCHANGED <<epoch, treeId, suspended, sentAppGen, recvHighGen, recvConsumed, deliveredApp,
                    skippedKeys, pendingCount, selfRemoveIssued, selfRemoveEpoch,
                    selfRemoveCount, stagedBaseEpoch, stagedBaseTree, stagedNextTree,
                    stagedIsReinit, winningTree>>
@@ -144,7 +148,7 @@ QueueProposal(m) ==
     /\ pendingCount[m] < 2
     /\ pendingCount' = [pendingCount EXCEPT ![m] = @ + 1]
     /\ revision' = [revision EXCEPT ![m] = @ + 1]
-    /\ UNCHANGED <<epoch, treeId, suspended, sentAppGen, recvHighGen, recvConsumed,
+    /\ UNCHANGED <<epoch, treeId, suspended, sentAppGen, recvHighGen, recvConsumed, deliveredApp,
                    skippedKeys, pastConsumed, selfRemoveIssued, selfRemoveEpoch,
                    selfRemoveCount, stagedBaseEpoch, stagedBaseTree, stagedNextTree,
                    stagedIsReinit, winningTree>>
@@ -159,7 +163,7 @@ IssueSelfRemove(m) ==
     /\ selfRemoveCount' = [selfRemoveCount EXCEPT ![m] = @ + 1]
     /\ pendingCount' = [pendingCount EXCEPT ![m] = @ + 1]
     /\ revision' = [revision EXCEPT ![m] = @ + 1]
-    /\ UNCHANGED <<epoch, treeId, suspended, sentAppGen, recvHighGen, recvConsumed,
+    /\ UNCHANGED <<epoch, treeId, suspended, sentAppGen, recvHighGen, recvConsumed, deliveredApp,
                    skippedKeys, pastConsumed, stagedBaseEpoch, stagedBaseTree,
                    stagedNextTree, stagedIsReinit, winningTree>>
 
@@ -169,7 +173,7 @@ ClearPending(m) ==
     /\ pendingCount[m] > 0
     /\ pendingCount' = [pendingCount EXCEPT ![m] = 0]
     /\ revision' = [revision EXCEPT ![m] = @ + 1]
-    /\ UNCHANGED <<epoch, treeId, suspended, sentAppGen, recvHighGen, recvConsumed,
+    /\ UNCHANGED <<epoch, treeId, suspended, sentAppGen, recvHighGen, recvConsumed, deliveredApp,
                    skippedKeys, pastConsumed, selfRemoveIssued, selfRemoveEpoch,
                    selfRemoveCount, stagedBaseEpoch, stagedBaseTree, stagedNextTree,
                    stagedIsReinit, winningTree>>
@@ -184,7 +188,7 @@ StagePublicCommit(m, candTree, isReinit) ==
     /\ stagedNextTree' = [stagedNextTree EXCEPT ![m] = candTree]
     /\ stagedIsReinit' = [stagedIsReinit EXCEPT ![m] = isReinit]
     /\ UNCHANGED <<epoch, revision, treeId, suspended, sentAppGen, recvHighGen,
-                   recvConsumed, skippedKeys, pastConsumed, pendingCount,
+                   recvConsumed, deliveredApp, skippedKeys, pastConsumed, pendingCount,
                    selfRemoveIssued, selfRemoveEpoch, selfRemoveCount, winningTree>>
 
 (* Phase 1b: Stage a private commit (bumps revision for outbound/inbound handshake ratchet commit!) *)
@@ -198,7 +202,7 @@ StagePrivateCommit(m, candTree, isReinit) ==
     /\ stagedNextTree' = [stagedNextTree EXCEPT ![m] = candTree]
     /\ stagedIsReinit' = [stagedIsReinit EXCEPT ![m] = isReinit]
     /\ UNCHANGED <<epoch, treeId, suspended, sentAppGen, recvHighGen,
-                   recvConsumed, skippedKeys, pastConsumed, pendingCount,
+                   recvConsumed, deliveredApp, skippedKeys, pastConsumed, pendingCount,
                    selfRemoveIssued, selfRemoveEpoch, selfRemoveCount, winningTree>>
 
 (* Delivery service finalizes at most ONE winning commit tree for epoch e *)
@@ -209,7 +213,7 @@ DsFinalize(e, candTree) ==
     /\ candTree \in CandidateTrees(e)
     /\ winningTree' = [winningTree EXCEPT ![e] = candTree]
     /\ UNCHANGED <<epoch, revision, treeId, suspended, sentAppGen, recvHighGen,
-                   recvConsumed, skippedKeys, pastConsumed, pendingCount,
+                   recvConsumed, deliveredApp, skippedKeys, pastConsumed, pendingCount,
                    selfRemoveIssued, selfRemoveEpoch, selfRemoveCount,
                    stagedBaseEpoch, stagedBaseTree, stagedNextTree, stagedIsReinit>>
 
@@ -230,6 +234,7 @@ MergeStagedCommit(m) ==
            /\ sentAppGen' = [sentAppGen EXCEPT ![m] = 0]
            /\ recvHighGen' = [recvHighGen EXCEPT ![m] = [s \in Members |-> 0]]
            /\ recvConsumed' = [recvConsumed EXCEPT ![m] = [s \in Members |-> {}]]
+           /\ deliveredApp' = [deliveredApp EXCEPT ![m] = [s \in Members |-> {}]]
            /\ skippedKeys' = [skippedKeys EXCEPT ![m] = [s \in Members |-> {}]]
            /\ pendingCount' = [pendingCount EXCEPT ![m] = 0]
            /\ selfRemoveIssued' = [selfRemoveIssued EXCEPT ![m] = FALSE]
@@ -252,7 +257,7 @@ RejectStaleStaged(m) ==
     /\ stagedNextTree' = [stagedNextTree EXCEPT ![m] = 0]
     /\ stagedIsReinit' = [stagedIsReinit EXCEPT ![m] = FALSE]
     /\ UNCHANGED <<epoch, revision, treeId, suspended, sentAppGen, recvHighGen,
-                   recvConsumed, skippedKeys, pastConsumed, pendingCount,
+                   recvConsumed, deliveredApp, skippedKeys, pastConsumed, pendingCount,
                    selfRemoveIssued, selfRemoveEpoch, selfRemoveCount, winningTree>>
 
 Next ==
@@ -264,9 +269,9 @@ Next ==
     \/ \E m \in Members : QueueProposal(m)
     \/ \E m \in Members : IssueSelfRemove(m)
     \/ \E m \in Members : ClearPending(m)
-    \/ \E m \in Members, c \in 102..105, r \in BOOLEAN : StagePublicCommit(m, c, r)
-    \/ \E m \in Members, c \in 102..105, r \in BOOLEAN : StagePrivateCommit(m, c, r)
-    \/ \E e \in 1..MaxEpoch, c \in 102..105 : DsFinalize(e, c)
+    \/ \E m \in Members : \E c \in CandidateTrees(epoch[m] + 1), r \in BOOLEAN : StagePublicCommit(m, c, r)
+    \/ \E m \in Members : \E c \in CandidateTrees(epoch[m] + 1), r \in BOOLEAN : StagePrivateCommit(m, c, r)
+    \/ \E e \in 1..MaxEpoch : \E c \in CandidateTrees(e) : DsFinalize(e, c)
     \/ \E m \in Members : MergeStagedCommit(m)
     \/ \E m \in Members : RejectStaleStaged(m)
 
@@ -296,6 +301,11 @@ ConsumedBoundedBySent ==
     \A m \in Members, s \in Members :
         (epoch[m] = epoch[s] /\ treeId[m] = treeId[s]) =>
             \A g \in recvConsumed[m][s] : g < sentAppGen[s]
+
+(* Validate-first zero-burn invariant: EVERY consumed generation was genuinely delivered (F-06) *)
+ConsumedEqualsDelivered ==
+    \A m \in Members, s \in Members :
+        recvConsumed[m][s] = deliveredApp[m][s]
 
 SelfRemoveEpochBound ==
     \A m \in Members :

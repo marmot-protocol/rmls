@@ -23,7 +23,9 @@ Built for predictable mobile and server deployments—including 24 MiB iOS Notif
 | `0x0001` | `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` | X25519 | AES-128-GCM | SHA-256 | Ed25519 |
 | `0x0003` | `MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519` | X25519 | ChaCha20-Poly1305 | SHA-256 | Ed25519 |
 | `0x0010` | `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` | X-Wing (`0x647a`) | AES-128-GCM | SHA-256 | Ed25519 |
-| `0x0020` | `MLS_256_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` | X-Wing (`0x647a`) | ChaCha20-Poly1305 | SHA-384 | ML-DSA-44 |
+| `0x0020` | `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` | X-Wing (`0x647a`) | ChaCha20-Poly1305 | SHA-384 | ML-DSA-44 |
+
+*(X-Wing `DeriveKeyPair` follows `draft-ietf-hpke-pq-05` §4 labeled SHAKE256 as normatively referenced by `draft-ietf-mls-pq-ciphersuites-08` §2, matching OpenMLS.)*
 
 Supports RFC 9420 (`ExternalCommit`, `ReInit`, `Branch`, `PreSharedKey`, `GroupContextExtensions`, `LastResort`) and `draft-ietf-mls-extensions-11` (`AppDataDictionary`, `AppDataUpdate` with optional `AppComponentProcessor`, `AppEphemeral`, `SelfRemove`, `SafeAAD`, `AppAck`, `content_media_types`).
 
@@ -67,9 +69,9 @@ rm -f /tmp/rmls_1000.snap
 
 | Layer | Scope & Invariants Proved | Negative Mutation / Gate |
 | --- | --- | --- |
-| **Lean 4** ([formal/lean/](formal/lean/)) | RFC 9420 Appendix C `TreeMath` (LCA minimality, §12.1.3 truncation, trailing-blank rejection), `Codec` canonical varints (`∀v < 2^30`), `Protocol` (`∀d` SecretTree forward erasure + TreeKEM key-ownership & `filteredCopath` coverage) | `-DwarningAsError=true`, `#print axioms` asserts **0 `sorryAx` / 0 custom axioms**, **6/6** injected mutations caught |
-| **TLA+ / TLC** ([formal/tla/](formal/tla/)) | `RmlsGroup` (110.8M states: epoch monotonicity, atomic error safety, `SelfRemove <= 1/epoch`, competing public/private commits), `RmlsMultiMemberDS` (3-member async DS + losing ExternalCommits), `RmlsMultiGroupSnapshot` (crash-recovery CAS + `(epoch, rev)` + mandatory Resumption PSK) | **4/4** invariant-specific mutants caught + **live 3-member Rust trace refinement** extracted directly from `Group::snapshot` |
-| **Kani MIR** ([src/kani_proofs.rs](src/kani_proofs.rs)) | **14 bounded model-checking proofs** directly on `rmls` Rust MIR (varints, `peek_wire_header`, `tree_math` LCA/bijections, reuse-guard involution, non-circular RFC §13.5 GREASE table, `PrivateMessage`, `SenderData`, `MessageRange`, media-type parser, `expand_with_label`, Snapshot v2 MAC & `ActiveEpochSecrets`) | **14/14** verified (`0` failures) |
+| **Lean 4** ([formal/lean/](formal/lean/)) | Universal `TreeMath` bijections, §12.1.3 truncation & wire-tree trailing-blank / right-half theorems + exhaustive LCA/copath check (`n ≤ 32`); universal `Codec` canonical varints (`∀v < 2^30`); universal `Protocol` (`∀d` SecretTree forward erasure + TreeKEM key-ownership & `filteredCopath` owned-key delivery) | `-DwarningAsError=true`, `#print axioms` asserts **0 `sorryAx` / 0 custom axioms** (`{propext, Classical.choice, Quot.sound}`), **6/6** injected mutations caught |
+| **TLA+ / TLC** ([formal/tla/](formal/tla/)) | `RmlsGroup` (epoch monotonicity, `ConsumedEqualsDelivered` zero-burn, `SelfRemove <= 1/epoch`, competing public/private commits), `RmlsMultiMemberDS` (3-member async DS + speculative ExternalCommit isolation), `RmlsMultiGroupSnapshot` (multi-step stage → CAS → publish crash windows & host-DB contracts) | **4/4** realistic invariant-specific mutants caught + **live 3-member Rust trace refinement** (incl. real `NonzeroPadding`, `RejectStaleStaged`, delayed decrypt, `ReInit`) |
+| **Kani MIR** ([src/kani_proofs.rs](src/kani_proofs.rs)) | **15 bounded model-checking proofs** directly on `rmls` Rust MIR (varints, `peek_wire_header`, `tree_math` LCA/bijections on `n ∈ 2..=8`, reuse-guard involution, non-circular 15-value RFC §13.5 & 8-value draft-11 GREASE tables, `PrivateMessage`, `SenderData`, `MessageRange`, media-type parser, stack+heap `expand_with_label`, AAD-bound Snapshot v2 MAC, `ActiveEpochSecrets`, `SecretTree::sender_data_key_nonce`) | **15/15** verified (`0` failures) |
 | **Test Vectors & Scale** ([tests/](tests/)) | **460/460** applicable IETF RFC 9420 vectors, FIPS 203/204 + X-Wing KATs, dual-backend 256 KiB guarded-stack tests (debug & release), 500 & 1,000-member `0x0020` scale tests | Dual-backend parity (`RustCryptoProvider` + `LibcruxPqProvider`) |
 | **Differential Interop** ([interop/](interop/)) | `rmls (RustCrypto)` ↔ `rmls (LibcruxPq)` ↔ `OpenMLS` ↔ `mls-rs` (plus optional `zmls` via `ZMLS_REPO`) across all 4 suites, ghost-parent removals, `SelfRemove`, ExternalCommit+Remove, non-empty GCE, External PSK, real `PrivateMessage` commits, Branch/ReInit, and randomized multi-epoch lifecycles | Wired into [CI](.github/workflows/ci.yml) |
 | **Coverage-Guided Fuzzing** ([fuzz/](fuzz/)) | 4 `cargo-fuzz` / libFuzzer + ASan targets: `fuzz_wire_roundtrip` (all 4 suites), `fuzz_snapshot_roundtrip` (real `0x0001`/`0x0020` v2 seeds + NonzeroPadding no-burn coverage assertions), `fuzz_stateful_group` (up to 16 members, all proposals, forks, `StagedCommit::export/import`), `fuzz_differential_peers` (`rmls ↔ OpenMLS`) | Curated seed replay in CI + 5h15m nightly corpus-growing [workflow](.github/workflows/fuzz-nightly.yml) (`-max_len=65536`) |
@@ -84,7 +86,7 @@ use rmls::proposals::Proposal;
 use rmls::types::{Capabilities, CipherSuite, Credential, Lifetime};
 
 fn example(rng: &mut impl CryptoRng, now_secs: u64, storage_mac_key: &[u8; 32]) {
-    let suite = CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44;
+    let suite = CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
     let caps = Capabilities::default_for_suite(suite);
     let lifetime = Lifetime { not_before: now_secs - 60, not_after: now_secs + 86_400 };
 
@@ -125,11 +127,13 @@ fn example(rng: &mut impl CryptoRng, now_secs: u64, storage_mac_key: &[u8; 32]) 
 }
 ```
 
-### Operational Notes
-- **Historical catch-up (`now_secs = None`):** Pass `Some(now_secs)` for live messages and `None` when replaying historical messages whose KeyPackage/LeafNode lifetimes have since expired.
-- **Snapshot trust boundary:** `Group::restore` / `restore_with_aad` rely on `storage_mac_key` as the integrity boundary and skip `O(N)` peer leaf signature verification for fast mobile wakes; use `restore_verified` / `restore_verified_with_aad` when importing an untrusted or migrated snapshot.
+### Operational & Host Security Contracts
+- **Snapshots are authenticated plaintext (`SecretBytes`), NOT encrypted at rest:** `storage_mac_key` + `aad` provide integrity and anti-rollback protection only. Hosts MUST encrypt `Group::snapshot*` and `StagedCommit::export` blobs with at-rest AEAD (e.g. OS keychain / SQLCipher / ChaCha20-Poly1305) before writing to untrusted storage, and commit snapshots atomically via `(epoch, revision)` CAS *before* transmitting encrypted messages on the network.
+- **Snapshot trust boundary:** `Group::restore` / `restore_with_aad` rely on `storage_mac_key` as the integrity boundary and skip `O(N)` peer leaf signature verification for fast mobile wakes; use `restore_verified` / `restore_verified_with_aad` (and `StagedCommit::import_verified`) when importing an untrusted or migrated snapshot.
+- **Authentication Service & lifecycle contracts:** Hosts MUST delete single-use `KeyPackageSecrets` upon join, verify `(committer_credential, committer_signature_key)` and `LeafChange` diffs before calling `merge_staged_commit`, hold speculative `join_by_external_commit` groups separate until DS confirmation, supply fresh unique `group_id`s and random `psk_nonce`s, and use `join_reinit_from_welcome` / `join_branch_from_welcome_with_epoch` for resumption joins.
+- **Historical catch-up (`now_secs = None`):** Pass `Some(now_secs)` for live messages and `None` when replaying historical messages whose KeyPackage/LeafNode lifetimes have since expired (use `Group::expired_peer_leaves(now_secs)` to audit idle expired leaves).
 - **Monotonic revision across rejoins:** When an evicted member is re-added via Welcome, call `Group::join_from_welcome_with_revision(..., prior_revision + 1, ...)` (and `ExternalCommitOptions::initial_revision` for external resyncs) so host rollback floors never regress.
-- **Crash-safe Commit publish:** Call `StagedCommit::export(key, aad)` before publishing a Commit over the network, and `StagedCommit::import(bytes, key, aad, padding)` on restart before calling `merge_staged_commit`.
+- **Crash-safe Commit publish:** Call `StagedCommit::export(key, aad)` (which domain-separates its inner `next_group` MAC under `RMSC-NEXT-GROUP-V2`) before publishing a Commit over the network, and `StagedCommit::import(bytes, key, aad, padding)` on restart before calling `merge_staged_commit`.
 
 ## Running Verification Locally
 

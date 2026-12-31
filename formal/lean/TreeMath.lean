@@ -347,6 +347,33 @@ theorem truncation_eliminates_ghost_parents (lastLeaf : Nat)
   simp only [hne, ↓reduceIte]
   exact truncation_sound_aux lastLeaf 1 31 hpos ⟨0, rfl⟩ (Or.inl rfl) (by omega)
 
+/-- Universal §12.1.3 wire-tree theorem (1): for EVERY `prefix : List Bool`, ANY wire tree
+    ending in a blank node (`false`) is rejected by `isValidWireTree` (F-22). -/
+theorem isValidWireTree_rejects_trailing_blank (pfx : List Bool) :
+    isValidWireTree (pfx ++ [false]) = false := by
+  unfold isValidWireTree
+  simp
+
+/-- Universal §12.1.3 wire-tree theorem (2): for EVERY `nodes : List Bool`, if `isValidWireTree`
+    accepts `nodes` and `nextPow2 (nodes.length / 2 + 1) > 1`, then the right half of the full
+    power-of-two tree MUST contain at least one non-blank leaf (F-22). -/
+theorem isValidWireTree_requires_nonempty_right_half (nodes : List Bool)
+    (hvalid : isValidWireTree nodes = true)
+    (hgt : nextPow2 (nodes.length / 2 + 1) > 1) :
+    hasNonBlankLeafFrom nodes (nextPow2 (nodes.length / 2 + 1)) = true := by
+  unfold isValidWireTree at hvalid
+  by_cases hlen : nodes.length = 0
+  · simp [hlen] at hvalid
+  · simp only [beq_iff_eq, hlen, ↓reduceIte] at hvalid
+    cases hlast : nodes.getLast? with
+    | none => simp [hlast] at hvalid
+    | some b =>
+      cases b
+      · simp [hlast] at hvalid
+      · simp only [hlast] at hvalid
+        have hnotle : ¬ (nextPow2 (nodes.length / 2 + 1) ≤ 1) := by omega
+        simpa [hnotle] using hvalid
+
 /-- Concrete §12.1.3 empty-right-half & trailing-blank rejections (including ghost-parent trees!). -/
 theorem wire_tree_rejects_empty_right_half_len2 :
     isValidWireTree [true, false] = false := by decide
