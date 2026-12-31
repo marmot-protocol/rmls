@@ -15,10 +15,17 @@ jobs:
           components: clippy
       - name: Verify zero proc-macros in rmls normal dependency tree
         run: |
-          TREE="$(cargo tree -p rmls -e normal --prefix depth)"
+          # Verify zero proc-macros on portable/aarch64 target (upstream curve25519-dalek uses
+          # curve25519-dalek-derive only for x86_64 AVX2/IFMA SIMD attributes).
+          TREE="$(cargo tree -p rmls -e normal --target aarch64-unknown-linux-gnu --prefix depth)"
           echo "$TREE"
           if echo "$TREE" | grep -E 'proc-macro|syn |quote |serde_derive|thiserror-impl|zeroize_derive'; then
             echo "FAIL: proc-macro crate leaked into rmls normal dependencies!"
+            exit 1
+          fi
+          HOST_TREE="$(cargo tree -p rmls -e normal --prefix depth)"
+          if echo "$HOST_TREE" | grep -E 'serde_derive|tls_codec_derive|thiserror-impl|zeroize_derive'; then
+            echo "FAIL: banned proc-macro crate leaked into rmls host dependencies!"
             exit 1
           fi
       - name: Clippy (-D warnings, --all-targets, default + libcrux-pq)
