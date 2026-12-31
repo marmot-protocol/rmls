@@ -27,12 +27,12 @@ jobs:
           - { backend: libcrux-pq, target: fuzz_stateful_group }
           - { backend: libcrux-pq, target: fuzz_differential_peers }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
       - name: Install cargo-fuzz
         run: cargo install --locked cargo-fuzz
       - name: Restore persistent live corpus
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: fuzz/live-corpus/${{ matrix.backend }}/${{ matrix.target }}
           key: rmls-corpus-${{ matrix.backend }}-${{ matrix.target }}-${{ github.run_id }}
@@ -52,7 +52,7 @@ jobs:
           cargo +nightly fuzz cmin --fuzz-dir fuzz $FEAT "${{ matrix.target }}" "$LIVE" || true
       - name: Upload crash artifacts on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-crash-${{ matrix.backend }}-${{ matrix.target }}
           path: fuzz/artifacts/
