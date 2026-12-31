@@ -50,6 +50,15 @@ pub trait Decode: Sized {
     }
 }
 
+/// Shared helper for redacted byte-length `Debug` formatting across public wire/protocol types.
+pub(crate) struct RedactedBytes(pub(crate) usize);
+
+impl core::fmt::Debug for RedactedBytes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "<REDACTED: {} bytes>", self.0)
+    }
+}
+
 /// Strict, bounds-checked TLS wire reader.
 #[derive(Clone)]
 pub struct Reader<'a> {

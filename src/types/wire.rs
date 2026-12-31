@@ -2,14 +2,14 @@
 //! `GroupInfo`, `UpdatePath`, `PreSharedKeyId`, `GroupSecrets`, `Welcome`, `RequiredCapabilities`,
 //! `ExternalSender`).
 
-use crate::codec::{Decode, Encode, Reader, Writer};
+use crate::codec::{Decode, Encode, Reader, RedactedBytes, Writer};
 use crate::types::{
     Capabilities, CipherSuite, Credential, Error, Extension, Lifetime, MAX_CAPABILITIES,
     MAX_EXTENSIONS, MAX_PSKS, MAX_TREE_NODES, MAX_UNMERGED_LEAVES, ProtocolVersion, Result,
     SecretBytes,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum LeafNodeSource {
     KeyPackage(Lifetime),
     Update,
@@ -101,7 +101,7 @@ impl Decode for LeafNode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ParentNode {
     pub encryption_key: Vec<u8>,
     pub parent_hash: Vec<u8>,
@@ -312,7 +312,7 @@ impl Decode for GroupInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HpkeCiphertext {
     pub kem_output: Vec<u8>,
     pub ciphertext: Vec<u8>,
@@ -334,7 +334,7 @@ impl Decode for HpkeCiphertext {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UpdatePathNode {
     pub encryption_key: Vec<u8>,
     pub encrypted_path_secret: Vec<HpkeCiphertext>,
@@ -504,7 +504,7 @@ impl Decode for GroupSecrets {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EncryptedGroupSecrets {
     pub new_member: Vec<u8>,
     pub encrypted_group_secrets: HpkeCiphertext,
@@ -614,10 +614,50 @@ impl Decode for ExternalSender {
 
 // --- Redacted Debug implementations (#38) ---
 
-struct RedactedBytes(usize);
-impl core::fmt::Debug for RedactedBytes {
+impl core::fmt::Debug for LeafNodeSource {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "<REDACTED: {} bytes>", self.0)
+        match self {
+            Self::KeyPackage(lt) => f.debug_tuple("KeyPackage").field(lt).finish(),
+            Self::Update => f.write_str("Update"),
+            Self::Commit(ph) => f.debug_tuple("Commit").field(&RedactedBytes(ph.len())).finish(),
+        }
+    }
+}
+
+impl core::fmt::Debug for ParentNode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ParentNode")
+            .field("encryption_key", &RedactedBytes(self.encryption_key.len()))
+            .field("parent_hash", &RedactedBytes(self.parent_hash.len()))
+            .field("unmerged_leaves", &self.unmerged_leaves)
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for HpkeCiphertext {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HpkeCiphertext")
+            .field("kem_output", &RedactedBytes(self.kem_output.len()))
+            .field("ciphertext", &RedactedBytes(self.ciphertext.len()))
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for UpdatePathNode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UpdatePathNode")
+            .field("encryption_key", &RedactedBytes(self.encryption_key.len()))
+            .field("encrypted_path_secret_len", &self.encrypted_path_secret.len())
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for EncryptedGroupSecrets {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EncryptedGroupSecrets")
+            .field("new_member", &RedactedBytes(self.new_member.len()))
+            .field("encrypted_group_secrets", &self.encrypted_group_secrets)
+            .finish()
     }
 }
 

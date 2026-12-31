@@ -29,7 +29,7 @@ pub enum ExtensionSite {
 }
 
 /// Entry inside an `AppDataDictionary` (extension 6) or `SafeAAD`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ComponentData {
     pub component_id: u16,
     pub data: Vec<u8>,
@@ -85,7 +85,7 @@ impl Decode for MessageRange {
 }
 
 /// Draft-11 `AppDataUpdate` operation (proposal 8).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AppDataUpdateOp {
     Update(Vec<u8>),
     Remove,

@@ -20,10 +20,16 @@ use crate::types::{
 
 /// Inline stack-sized subtree hash (`<= 48` bytes for SHA-256 / SHA-384), eliminating
 /// per-node `Vec<u8>` heap allocations in `RatchetTree.hash_cache`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CachedHash {
     pub(crate) len: u8,
     pub(crate) bytes: [u8; 48],
+}
+
+impl core::fmt::Debug for CachedHash {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        crate::codec::RedactedBytes(self.len as usize).fmt(f)
+    }
 }
 
 impl CachedHash {

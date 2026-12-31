@@ -221,10 +221,25 @@ impl Decode for FramedContent {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FramedContentAuthData {
     pub signature: Vec<u8>,
     pub confirmation_tag: Option<Vec<u8>>,
+}
+
+impl core::fmt::Debug for FramedContentAuthData {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FramedContentAuthData")
+            .field("signature", &crate::codec::RedactedBytes(self.signature.len()))
+            .field(
+                "confirmation_tag",
+                &self
+                    .confirmation_tag
+                    .as_ref()
+                    .map(|t| crate::codec::RedactedBytes(t.len())),
+            )
+            .finish()
+    }
 }
 
 impl FramedContentAuthData {

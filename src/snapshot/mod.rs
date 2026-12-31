@@ -60,11 +60,21 @@ pub(crate) const TAG_PENDING_UPDATE_KEYS: u16 = 0x800c;
 
 /// Minimal per-member entry retained in `PastEpochState` for delayed application signature
 /// verification and RFC 9420 §11.3 Branch membership validation (5× smaller than full RatchetTree).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PastEpochMember {
     pub leaf_index: u32,
     pub signature_key: Vec<u8>,
     pub credential: Credential,
+}
+
+impl core::fmt::Debug for PastEpochMember {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PastEpochMember")
+            .field("leaf_index", &self.leaf_index)
+            .field("signature_key", &crate::codec::RedactedBytes(self.signature_key.len()))
+            .field("credential", &self.credential)
+            .finish()
+    }
 }
 
 impl Encode for PastEpochMember {

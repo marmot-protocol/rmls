@@ -212,10 +212,22 @@ impl Decode for Proposal {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ProposalOrRef {
     Proposal(Box<Proposal>),
     Reference(Vec<u8>),
+}
+
+impl core::fmt::Debug for ProposalOrRef {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Proposal(p) => f.debug_tuple("Proposal").field(p).finish(),
+            Self::Reference(r) => f
+                .debug_tuple("Reference")
+                .field(&crate::codec::RedactedBytes(r.len()))
+                .finish(),
+        }
+    }
 }
 
 impl Encode for ProposalOrRef {
@@ -322,6 +334,27 @@ impl core::fmt::Debug for Proposal {
                 .field("data", &format_args!("<REDACTED: {} bytes>", data.len()))
                 .finish(),
             Self::SelfRemove => f.write_str("SelfRemove"),
+        }
+    }
+}
+
+impl core::fmt::Debug for crate::extensions::ComponentData {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ComponentData")
+            .field("component_id", &self.component_id)
+            .field("data", &crate::codec::RedactedBytes(self.data.len()))
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for AppDataUpdateOp {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Update(d) => f
+                .debug_tuple("Update")
+                .field(&crate::codec::RedactedBytes(d.len()))
+                .finish(),
+            Self::Remove => f.write_str("Remove"),
         }
     }
 }

@@ -2337,6 +2337,111 @@ fn run_debug_redaction_and_eviction_regressions<P: CryptoProvider>() {
         let sa_ctrl = rmls::types::SecretArray::new([233u8; 32]);
         assert_redacted("SecretBytes", format!("{sb_ctrl:?}"), format!("{sb_ctrl:#?}"));
         assert_redacted("SecretArray", format!("{sa_ctrl:?}"), format!("{sa_ctrl:#?}"));
+
+        // Extended coverage across all remaining public Debug types (#38 Round 2):
+        let cd = ComponentData {
+            component_id: 0x8001,
+            data: aad_marker.clone(),
+        };
+        assert_redacted("ComponentData", format!("{cd:?}"), format!("{cd:#?}"));
+        let op = AppDataUpdateOp::Update(pt_marker.clone());
+        assert_redacted("AppDataUpdateOp", format!("{op:?}"), format!("{op:#?}"));
+        let pem = rmls::snapshot::PastEpochMember {
+            leaf_index: 0,
+            signature_key: cred_marker.clone(),
+            credential: c_basic.clone(),
+        };
+        assert_redacted("PastEpochMember", format!("{pem:?}"), format!("{pem:#?}"));
+        let pref_or = rmls::proposals::ProposalOrRef::Reference(gid_marker.clone());
+        assert_redacted("ProposalOrRef", format!("{pref_or:?}"), format!("{pref_or:#?}"));
+        let ct = rmls::types::HpkeCiphertext {
+            kem_output: pt_marker.clone(),
+            ciphertext: aad_marker.clone(),
+        };
+        assert_redacted("HpkeCiphertext", format!("{ct:?}"), format!("{ct:#?}"));
+        let upn = rmls::types::UpdatePathNode {
+            encryption_key: cred_marker.clone(),
+            encrypted_path_secret: vec![ct.clone()],
+        };
+        assert_redacted("UpdatePathNode", format!("{upn:?}"), format!("{upn:#?}"));
+        let commit_dbg = rmls::proposals::Commit {
+            proposals: vec![pref_or],
+            path: Some(rmls::types::UpdatePath {
+                leaf_node: alice.member(0).unwrap().clone(),
+                nodes: vec![upn],
+            }),
+        };
+        assert_redacted("Commit", format!("{commit_dbg:?}"), format!("{commit_dbg:#?}"));
+        let egs = rmls::types::EncryptedGroupSecrets {
+            new_member: gid_marker.clone(),
+            encrypted_group_secrets: ct,
+        };
+        assert_redacted("EncryptedGroupSecrets", format!("{egs:?}"), format!("{egs:#?}"));
+        let auth_data = rmls::framing::FramedContentAuthData {
+            signature: cred_marker.clone(),
+            confirmation_tag: Some(aad_marker.clone()),
+        };
+        assert_redacted("FramedContentAuthData", format!("{auth_data:?}"), format!("{auth_data:#?}"));
+        let ac = rmls::framing::AuthenticatedContent {
+            wire_format: rmls::types::WireFormat::PublicMessage,
+            content: fc.clone(),
+            auth: auth_data.clone(),
+        };
+        assert_redacted("AuthenticatedContent", format!("{ac:?}"), format!("{ac:#?}"));
+        let pub_m = rmls::framing::PublicMessage {
+            content: fc,
+            auth: auth_data,
+            membership_tag: Some(pt_marker.clone()),
+        };
+        assert_redacted("PublicMessage", format!("{pub_m:?}"), format!("{pub_m:#?}"));
+        let pnode = rmls::types::ParentNode {
+            encryption_key: cred_marker.clone(),
+            parent_hash: aad_marker.clone(),
+            unmerged_leaves: vec![1],
+        };
+        assert_redacted("ParentNode", format!("{pnode:?}"), format!("{pnode:#?}"));
+        let lns = LeafNodeSource::Commit(pt_marker.clone());
+        assert_redacted("LeafNodeSource", format!("{lns:?}"), format!("{lns:#?}"));
+        let ext_dbg = Extension {
+            extension_type: 0xff01,
+            extension_data: pt_marker.clone(),
+        };
+        assert_redacted("Extension", format!("{ext_dbg:?}"), format!("{ext_dbg:#?}"));
+        let es_dbg = rmls::types::ExternalSender {
+            signature_key: cred_marker.clone(),
+            credential: c_x509,
+        };
+        assert_redacted("ExternalSender", format!("{es_dbg:?}"), format!("{es_dbg:#?}"));
+        let psk_dbg = PreSharedKeyId {
+            psk: Psk::Resumption {
+                usage: ResumptionPskUsage::Application,
+                psk_group_id: gid_marker.clone(),
+                psk_epoch: epoch_marker,
+            },
+            psk_nonce: aad_marker.clone(),
+        };
+        assert_redacted("PreSharedKeyId", format!("{psk_dbg:?}"), format!("{psk_dbg:#?}"));
+        let reinit_dbg = ReInitProposal {
+            group_id: gid_marker.clone(),
+            version: ProtocolVersion::Mls10,
+            cipher_suite: suite,
+            extensions: vec![ext_dbg],
+        };
+        assert_redacted("ReInitProposal", format!("{reinit_dbg:?}"), format!("{reinit_dbg:#?}"));
+        let gc_dbg = alice.group_context();
+        assert_redacted("GroupContext", format!("{gc_dbg:?}"), format!("{gc_dbg:#?}"));
+        let tree_dbg = alice.tree();
+        assert_redacted("RatchetTree", format!("{tree_dbg:?}"), format!("{tree_dbg:#?}"));
+        assert_redacted("KeyPackage", format!("{kp_b:?}"), format!("{kp_b:#?}"));
+        let gi_wire = alice.export_group_info(true, true, &mut rng).unwrap();
+        let gi_msg = rmls::framing::MlsMessage::from_bytes(&gi_wire).unwrap();
+        assert_redacted("GroupInfo/MlsMessage", format!("{gi_msg:?}"), format!("{gi_msg:#?}"));
+        let w_dbg = Welcome {
+            cipher_suite: suite,
+            secrets: vec![egs],
+            encrypted_group_info: pt_marker.clone(),
+        };
+        assert_redacted("Welcome", format!("{w_dbg:?}"), format!("{w_dbg:#?}"));
     }
 
     // 2. #39: Evicted terminal state preserves prior-epoch public tree across restore &
