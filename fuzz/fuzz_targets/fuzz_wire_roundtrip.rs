@@ -10,12 +10,13 @@ use rmls::extensions::{
     ExtensionSite, decode_app_ack, decode_dictionary, decode_safe_aad, encode_app_ack,
     encode_dictionary, encode_safe_aad, validate_media_type_list,
 };
-use rmls::framing::{MlsMessage, peek_wire_header};
+use rmls::framing::{MlsMessage, peek_wire_header, peek_wire_header_exact};
 use rmls::group::{Group, GroupConfig};
 use rmls::proposals::{Commit, Proposal};
 use rmls::tree::RatchetTree;
 use rmls::types::{
-    Capabilities, CipherSuite, Credential, GroupInfo, GroupSecrets, KeyPackage, Lifetime, Welcome,
+    Capabilities, CipherSuite, Credential, GroupContext, GroupInfo, GroupSecrets, KeyPackage,
+    LeafNode, Lifetime, ParentNode, UpdatePath, Welcome,
 };
 
 #[cfg(feature = "libcrux-pq")]
@@ -111,11 +112,12 @@ fuzz_target!(|data: &[u8]| {
     let fix = &fixtures()[suite_idx];
 
     let _ = peek_wire_header(data);
+    let _ = peek_wire_header_exact(data);
 
     if let Ok(msg) = MlsMessage::from_bytes(data) {
         let reencoded = msg.to_bytes().expect("valid decoded MlsMessage must re-encode");
         assert_eq!(reencoded, data);
-        let hdr = peek_wire_header(&reencoded).expect("valid MlsMessage must peek");
+        let hdr = peek_wire_header_exact(&reencoded).expect("valid MlsMessage must peek exact");
         assert_eq!(hdr.wire_format, msg.wire_format());
     }
 
@@ -123,6 +125,21 @@ fuzz_target!(|data: &[u8]| {
         let reencoded = tree.encode_wire().expect("decoded tree must re-encode");
         assert_eq!(reencoded, data);
         let _ = tree.validate::<ActiveProvider>(fix.suite, b"fuzz-wire-gid");
+    }
+
+    // Standalone struct roundtrip & invariant assertions (F-41)
+    if let Ok(ln) = LeafNode::from_bytes(data) {
+        assert_eq!(ln.to_bytes().expect("leaf_node re-encode"), data);
+    }
+    if let Ok(pn) = ParentNode::from_bytes(data) {
+        assert!(!pn.unmerged_leaves.windows(2).any(|w| w[1] <= w[0]));
+        assert_eq!(pn.to_bytes().expect("parent_node re-encode"), data);
+    }
+    if let Ok(gc) = GroupContext::from_bytes(data) {
+        assert_eq!(gc.to_bytes().expect("group_context re-encode"), data);
+    }
+    if let Ok(up) = UpdatePath::from_bytes(data) {
+        assert_eq!(up.to_bytes().expect("update_path re-encode"), data);
     }
 
     if let Ok(prop) = Proposal::from_bytes(data) {

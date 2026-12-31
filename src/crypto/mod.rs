@@ -149,12 +149,11 @@ impl ExpandedSigKey {
         match self {
             Self::Ed25519(sk) => Ok(sk.sign(msg).to_bytes().to_vec()),
             Self::MlDsa44(sk) => {
-                let mut rnd = SecretArray::<32>::zeroed();
-                rng.fill_bytes(rnd.as_mut_array());
-                let prefix = [0u8, 0u8];
+                // FIPS 204 Algorithm 2 pure ML-DSA with empty context via fallible sign_randomized (F-34).
                 let sig = sk
                     .expanded_key()
-                    .sign_internal(&[&prefix, msg], rnd.as_array().into());
+                    .sign_randomized(msg, &[], rng)
+                    .map_err(|_| Error::CryptoError)?;
                 Ok(sig.encode().to_vec())
             }
         }
@@ -177,7 +176,7 @@ fn write_varint_stack(buf: &mut [u8], pos: &mut usize, val: usize) {
     }
 }
 
-/// Helper functions built directly atop `CryptoProvider` (RFC 9420 §5.1–§5.2).
+/// Helper functions built directly atop `CryptoProvider` (RFC 9420 §8 KDF helpers).
 /// Uses a zero-allocation `[u8; 128]` stack fast path for `HkdfLabel` when `total <= 128`.
 pub fn expand_with_label<P: CryptoProvider>(
     suite: CipherSuite,
@@ -267,18 +266,20 @@ pub fn sign_with_label<P: CryptoProvider>(
 }
 
 /// Sign using a cached pre-expanded `ExpandedSigKey` when `P::USES_STANDARD_SIG` is true,
-/// avoiding ML-DSA-44 key expansion on every message/commit.
+/// avoiding ML-DSA-44 key expansion on every message/commit (and avoiding eager expansion on custom providers, I-04).
 pub fn sign_with_label_cached<P: CryptoProvider>(
     suite: CipherSuite,
-    cached: &ExpandedSigKey,
+    cached: Option<&ExpandedSigKey>,
     seed32: &[u8; 32],
     label: &[u8],
     content: &[u8],
     rng: &mut impl CryptoRng,
 ) -> Result<Vec<u8>> {
     let sign_content = encode_sign_content(label, content)?;
-    if P::USES_STANDARD_SIG {
-        cached.sign_raw(sign_content.as_slice(), rng)
+    if P::USES_STANDARD_SIG
+        && let Some(key) = cached
+    {
+        key.sign_raw(sign_content.as_slice(), rng)
     } else {
         P::sign_raw(suite, seed32, sign_content.as_slice(), rng)
     }
@@ -542,13 +543,11 @@ fn mldsa44_pk_from_seed(seed32: &[u8; 32]) -> Vec<u8> {
 #[inline(never)]
 fn mldsa44_sign(seed32: &[u8; 32], msg: &[u8], rng: &mut impl CryptoRng) -> Result<Vec<u8>> {
     let sk = Box::new(MlDsaSk::<MlDsa44>::from_seed(seed32.into()));
-    let mut rnd = SecretArray::<32>::zeroed();
-    rng.fill_bytes(rnd.as_mut_array());
-    // FIPS 204 Algorithm 2 pure ML-DSA with empty context: M' = 0x00 || 0x00 || M
-    let prefix = [0u8, 0u8];
+    // FIPS 204 Algorithm 2 pure ML-DSA with empty context via fallible sign_randomized (F-34).
     let sig = sk
         .expanded_key()
-        .sign_internal(&[&prefix, msg], rnd.as_array().into());
+        .sign_randomized(msg, &[], rng)
+        .map_err(|_| Error::CryptoError)?;
     Ok(sig.encode().to_vec())
 }
 
@@ -598,7 +597,7 @@ pub fn validate_mlkem768_pk_direct(ek: &[u8]) -> Result<()> {
 
 fn validate_sig_key_impl(suite: CipherSuite, pk: &[u8]) -> Result<()> {
     if suite.is_mldsa44() {
-        // FIPS 204 §7.1: pkDecode accepts any 1312-byte encoding; skip redundant 4x4 matrix expansion.
+        // FIPS 204 §7.2 Algorithm 23: pkDecode accepts any 1312-byte encoding; skip redundant 4x4 matrix expansion.
         if pk.len() == 1312 {
             Ok(())
         } else {

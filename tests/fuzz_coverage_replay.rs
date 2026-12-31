@@ -346,7 +346,7 @@ fn generate_real_snapshot_v2_seeds() {
         ),
         (
             "real_snap_v2_0020",
-            CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44,
+            CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44,
         ),
     ] {
         let mut rng = ReplayRng(0x5EED_0000 ^ u64::from(suite.id()));

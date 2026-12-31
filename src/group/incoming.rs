@@ -85,6 +85,9 @@ impl<P: CryptoProvider> Group<P> {
         opts: ProcessMessageOptions<'_>,
         psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
     ) -> Result<ProcessedMessage<P>> {
+        if wire_bytes.len() > crate::tree::MAX_TREE_WIRE_BYTES {
+            return Err(Error::LimitExceeded);
+        }
         let msg = MlsMessage::from_bytes(wire_bytes)?;
         match msg.body {
             MlsMessageBody::PublicMessage(pm) => {
@@ -269,6 +272,13 @@ impl<P: CryptoProvider> Group<P> {
                     now_secs,
                     self.config.allow_new_member_proposals,
                 )?;
+                if let Some(max_lt) = self.config.max_leaf_lifetime
+                    && let Proposal::Add(ref kp) = **prop
+                    && let crate::types::LeafNodeSource::KeyPackage(lt) = kp.leaf_node.leaf_node_source
+                    && lt.not_after.saturating_sub(lt.not_before) > max_lt
+                {
+                    return Err(Error::ExpiredLifetime);
+                }
                 let next_rev = self.revision.checked_add(1).ok_or(Error::RevisionOverflow)?;
                 let reference =
                     make_proposal_ref::<P>(self.suite, &unprot.auth_content.to_bytes()?)?;
@@ -330,6 +340,13 @@ impl<P: CryptoProvider> Group<P> {
                     now_secs,
                     self.config.allow_new_member_proposals,
                 )?;
+                if let Some(max_lt) = self.config.max_leaf_lifetime
+                    && let Proposal::Add(ref kp) = **prop
+                    && let crate::types::LeafNodeSource::KeyPackage(lt) = kp.leaf_node.leaf_node_source
+                    && lt.not_after.saturating_sub(lt.not_before) > max_lt
+                {
+                    return Err(Error::ExpiredLifetime);
+                }
                 let next_rev = self.revision.checked_add(1).ok_or(Error::RevisionOverflow)?;
                 let reference = make_proposal_ref::<P>(self.suite, &auth.to_bytes()?)?;
                 self.queue.add(PendingProposal {
@@ -448,7 +465,7 @@ impl<P: CryptoProvider> Group<P> {
                 &exclude_leaves,
                 is_external,
             )?;
-            validate_tree_capabilities(self.suite, &applied.new_extensions, &new_tree)?;
+            validate_tree_capabilities::<P>(self.suite, &applied.new_extensions, &new_tree)?;
         }
 
         let init_secret = if let Some(ref kem_out) = applied.external_init_kem {

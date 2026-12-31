@@ -530,6 +530,12 @@ pub fn check_leaf_capabilities(suite: crate::types::CipherSuite, leaf: &LeafNode
     {
         return Err(Error::InvalidLeafNode);
     }
+    // RFC 9420 §7.2: default extensions (1..=5) & proposals (1..=7) MUST NOT appear in Capabilities.
+    if leaf.capabilities.extensions.iter().any(|&e| (1..=5).contains(&e))
+        || leaf.capabilities.proposals.iter().any(|&p| (1..=7).contains(&p))
+    {
+        return Err(Error::InvalidLeafNode);
+    }
     for ext in &leaf.extensions {
         if ext.extension_type > 5
             && !is_rfc9420_grease(ext.extension_type)

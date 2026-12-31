@@ -394,7 +394,7 @@ impl<P: CryptoProvider> Group<P> {
                 rng,
             )?;
             new_tree.check_unique_keys()?;
-            validate_tree_capabilities(self.suite, &applied.new_extensions, &new_tree)?;
+            validate_tree_capabilities::<P>(self.suite, &applied.new_extensions, &new_tree)?;
             for (node, sk) in encap.new_path_keys {
                 new_private_keys.set(node, sk);
             }

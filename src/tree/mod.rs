@@ -572,8 +572,9 @@ impl RatchetTree {
             return Err(Error::DecryptionFailed);
         }
 
-        let mut derived_keys = Vec::new();
-        for &pnode in &fdp[anc_pos..] {
+        let slice = &fdp[anc_pos..];
+        let mut derived_keys: Vec<(u32, Box<SecretArray<32>>)> = Vec::with_capacity(slice.len());
+        for &pnode in slice {
             let node_secret = derive_secret::<P>(suite, cur_secret.as_slice(), b"node")?;
             let (psk, ppk) = hpke::derive_key_pair::<P>(suite, node_secret.as_slice())?;
             let tree_pk = self
@@ -582,12 +583,12 @@ impl RatchetTree {
             if !ct_eq(&ppk, tree_pk) {
                 return Err(Error::InvalidParentHash);
             }
-            derived_keys.push((pnode, psk));
+            derived_keys.push((pnode, Box::new(psk)));
             cur_secret = derive_secret::<P>(suite, cur_secret.as_slice(), b"path")?;
         }
 
         for (pnode, psk) in derived_keys {
-            private_keys.set(pnode, psk);
+            private_keys.set(pnode, *psk);
         }
         Ok(cur_secret)
     }
@@ -601,6 +602,9 @@ impl RatchetTree {
         path_secret: &[u8],
         private_keys: &mut PrivateTreeKeys,
     ) -> Result<()> {
+        if path_secret.len() != suite.hash_len() {
+            return Err(Error::InvalidWelcome);
+        }
         let signer_node = tree_math::leaf_to_node(signer_leaf)?;
         let own_node = tree_math::leaf_to_node(own_leaf)?;
         let ancestor = tree_math::common_ancestor(signer_node, own_node)?;
@@ -611,8 +615,9 @@ impl RatchetTree {
             .ok_or(Error::InvalidWelcome)?;
 
         let mut cur_secret = SecretBytes::from_slice(path_secret);
-        let mut derived = Vec::new();
-        for &pnode in &fdp[start..] {
+        let slice = &fdp[start..];
+        let mut derived: Vec<(u32, Box<SecretArray<32>>)> = Vec::with_capacity(slice.len());
+        for &pnode in slice {
             let node_secret = derive_secret::<P>(suite, cur_secret.as_slice(), b"node")?;
             let (psk, ppk) = hpke::derive_key_pair::<P>(suite, node_secret.as_slice())?;
             let tree_pk = self
@@ -621,11 +626,11 @@ impl RatchetTree {
             if !ct_eq(&ppk, tree_pk) {
                 return Err(Error::InvalidWelcome);
             }
-            derived.push((pnode, psk));
+            derived.push((pnode, Box::new(psk)));
             cur_secret = derive_secret::<P>(suite, cur_secret.as_slice(), b"path")?;
         }
         for (pnode, psk) in derived {
-            private_keys.set(pnode, psk);
+            private_keys.set(pnode, *psk);
         }
         Ok(())
     }

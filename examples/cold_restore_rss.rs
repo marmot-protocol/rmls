@@ -48,7 +48,7 @@ fn main() {
     match mode {
         "write" => {
             let n: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1000);
-            let suite = CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44;
+            let suite = CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
             let mut rng = DetRng(0xC01D_0000 + n as u64);
             let caps = Capabilities::default_for_suite(suite);
             let lt = Lifetime {

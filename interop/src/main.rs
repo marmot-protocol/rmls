@@ -379,7 +379,7 @@ fn scenario_reinit_cross_suite() {
 
     let mut rng = R(909);
     let s1 = rmls::types::CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519;
-    let s2 = rmls::types::CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44;
+    let s2 = rmls::types::CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
     let caps_all = rmls::types::Capabilities {
         versions: vec![1],
         cipher_suites: vec![0x0001, 0x0003, 0x0010, 0x0020],
@@ -1069,7 +1069,7 @@ fn scenario_draft11_external_commit(suite: u16) {
 fn scenario_branch_and_reinit_cross_peer() {
     // 1. Branch across rmls (RustCrypto) <-> rmls (LibcruxPq) on 0x0020 (including past-epoch Branch PSK!)
     let mut rng = InteropRng(0xE400);
-    let s2 = rmls::types::CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44;
+    let s2 = rmls::types::CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
     let caps = rmls::types::Capabilities::default_for_suite(s2);
     let lt = rmls::types::Lifetime {
         not_before: 1,

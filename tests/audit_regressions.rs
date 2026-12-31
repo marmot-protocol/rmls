@@ -847,7 +847,7 @@ fn test_256kib_stack_all_suites<P: CryptoProvider>() {
                 let reinit = Proposal::ReInit(ReInitProposal {
                     group_id: b"reinit-successor".to_vec(),
                     version: ProtocolVersion::Mls10,
-                    cipher_suite: CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44,
+                    cipher_suite: CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44,
                     extensions: vec![],
                 });
                 let st_r = alice
@@ -869,10 +869,10 @@ fn test_256kib_stack_all_suites<P: CryptoProvider>() {
                 rng.fill_bytes(&mut bob_new_seed);
                 rng.fill_bytes(&mut alice_new_seed);
                 let (bob_kp2, bob_sec2) = Group::<P>::create_key_package(
-                    CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44,
+                    CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44,
                     Credential::Basic(b"bob".to_vec()),
                     &bob_new_seed,
-                    full_caps(CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44),
+                    full_caps(CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44),
                     default_lifetime(),
                     vec![],
                     vec![],
@@ -880,10 +880,10 @@ fn test_256kib_stack_all_suites<P: CryptoProvider>() {
                 )
                 .unwrap();
                 let (carol_kp2, _) = Group::<P>::create_key_package(
-                    CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44,
+                    CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44,
                     Credential::Basic(b"carol".to_vec()),
                     &bob_new_seed.map(|b| b ^ 0x55),
-                    full_caps(CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44),
+                    full_caps(CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44),
                     default_lifetime(),
                     vec![],
                     vec![],
@@ -894,11 +894,11 @@ fn test_256kib_stack_all_suites<P: CryptoProvider>() {
                     &alice,
                     ResumptionPskUsage::Reinit,
                     b"reinit-successor".to_vec(),
-                    CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44,
+                    CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44,
                     vec![],
                     Credential::Basic(b"alice".to_vec()),
                     &alice_new_seed,
-                    full_caps(CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44),
+                    full_caps(CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44),
                     default_lifetime(),
                     vec![],
                     vec![bob_kp2.clone(), carol_kp2],
@@ -937,7 +937,7 @@ fn export_and_validate_live_tla_trace() {
     use std::collections::BTreeMap;
     let mut rng = DetRng(808);
     let mac_key = [0x88u8; 32];
-    let suite = CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44;
+    let suite = CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
 
     // Build a 3-member group (0 = Alice, 1 = Bob, 2 = Carol)
     let mut seeds = [[0u8; 32]; 3];
@@ -2678,7 +2678,7 @@ fn test_signoff_polish_regressions<P: CryptoProvider>() {
     // 1. Evicted member snapshot zeroes ALL secret_tree nodes & ratchets (0x0001 & 0x0020)
     for ev_suite in [
         CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519,
-        CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44,
+        CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44,
     ] {
         let (mut a, mut b) = make_two_member_group::<P>(ev_suite, &mut rng, vec![], vec![]);
         let _ = b.create_application_message(b"warm-ratchet", vec![], &mut rng).unwrap();

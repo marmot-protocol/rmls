@@ -123,7 +123,7 @@ fn make_pair<P: CryptoProvider>(
 fn run_p0_regressions<P: CryptoProvider>() {
     let mut rng = DetRng(0xA0D1_7000);
     let suite = CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519;
-    let pq_suite = CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44;
+    let pq_suite = CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
 
     // F-01: Slicing embedded RMLS snapshot out of StagedCommit::export MUST fail Group::restore_with_aad!
     {
@@ -1142,4 +1142,261 @@ fn audit_7model_p1_rustcrypto() {
 #[test]
 fn audit_7model_p1_libcrux_pq() {
     run_p1_regressions::<LibcruxPqProvider>();
+}
+
+fn run_p2_code_regressions<P: CryptoProvider>() {
+    let mut rng = DetRng(0xA0D1_7200);
+    let suite = CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519;
+
+    // F-24: Default extensions (1..=5) & proposals (1..=7) rejected in Capabilities before signing
+    {
+        let mut s = [0u8; 32];
+        rng.fill_bytes(&mut s);
+        let mut bad_ext_caps = full_caps(suite);
+        bad_ext_caps.extensions.push(Extension::RATCHET_TREE); // 0x0002 default
+        assert_eq!(
+            Group::<P>::create_key_package(
+                suite,
+                Credential::Basic(b"bad-caps".to_vec()),
+                &s,
+                bad_ext_caps,
+                default_lt(),
+                vec![],
+                vec![],
+                &mut rng,
+            )
+            .err(),
+            Some(Error::InvalidLeafNode)
+        );
+        let mut bad_prop_caps = full_caps(suite);
+        bad_prop_caps.proposals.push(1); // Add default
+        assert_eq!(
+            Group::<P>::create_key_package(
+                suite,
+                Credential::Basic(b"bad-prop-caps".to_vec()),
+                &s,
+                bad_prop_caps,
+                default_lt(),
+                vec![],
+                vec![],
+                &mut rng,
+            )
+            .err(),
+            Some(Error::InvalidLeafNode)
+        );
+    }
+
+    // F-25: CipherSuite 0x0020 renamed to Mls128XwingChacha20Poly1305Sha384MlDsa44 (with deprecated alias)
+    {
+        assert_eq!(
+            CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44.id(),
+            0x0020
+        );
+        #[allow(deprecated)]
+        let alias = CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44;
+        assert_eq!(alias, CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44);
+    }
+
+    // F-26 & F-28: Generic join_from_welcome rejects Branch/ReInit Welcomes; join_branch_from_welcome_with_epoch reports matched_epoch
+    {
+        let (a, b, sa, sb) = make_pair::<P>(suite, &mut rng, vec![], vec![]);
+        let (b_kp, b_sec) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"bob".to_vec()),
+            &sb,
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        let (a_br, w_br) = Group::<P>::create_resumption_group(
+            &a,
+            ResumptionPskUsage::Branch,
+            b"branch-f26-f28".to_vec(),
+            suite,
+            vec![],
+            Credential::Basic(b"alice".to_vec()),
+            &sa,
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![b_kp.clone()],
+            Some(2000),
+            GroupConfig::default(),
+            &mut rng,
+        )
+        .unwrap();
+        let rpsk = b.resumption_psk().unwrap();
+        assert_eq!(
+            Group::<P>::join_from_welcome(
+                &w_br,
+                &b_kp,
+                &b_sec,
+                None,
+                GroupConfig::default(),
+                &|_| Some(rpsk.clone()),
+            )
+            .err(),
+            Some(Error::ReInitError),
+            "F-26: generic join_from_welcome must reject Branch Welcome"
+        );
+        let (b_br, matched_ep) = Group::<P>::join_branch_from_welcome_with_epoch(
+            &b,
+            &w_br,
+            &b_kp,
+            &b_sec,
+            None,
+            Some(2000),
+            GroupConfig::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(matched_ep, b.epoch());
+        assert_eq!(
+            a_br.epoch_authenticator().unwrap(),
+            b_br.epoch_authenticator().unwrap()
+        );
+    }
+
+    // F-29, F-30 & F-37: max_leaf_lifetime, invalid local lifetime, kp_extensions capability, ExternalSender key, expired_peer_leaves
+    {
+        let mut s = [0u8; 32];
+        rng.fill_bytes(&mut s);
+        // F-37: not_after <= not_before rejected before signing
+        assert_eq!(
+            Group::<P>::create_key_package(
+                suite,
+                Credential::Basic(b"bad-lt".to_vec()),
+                &s,
+                full_caps(suite),
+                Lifetime {
+                    not_before: 1000,
+                    not_after: 1000,
+                },
+                vec![],
+                vec![],
+                &mut rng,
+            )
+            .err(),
+            Some(Error::ExpiredLifetime)
+        );
+        // F-37: unadvertised kp_extension rejected before signing
+        assert_eq!(
+            Group::<P>::create_key_package(
+                suite,
+                Credential::Basic(b"bad-kp-ext".to_vec()),
+                &s,
+                full_caps(suite),
+                default_lt(),
+                vec![],
+                vec![Extension {
+                    extension_type: 0xff99,
+                    extension_data: vec![1],
+                }],
+                &mut rng,
+            )
+            .err(),
+            Some(Error::UnsupportedExtension(0xff99))
+        );
+        // F-37: invalid ExternalSender signature_key rejected at Group::create
+        let mut es_w = Writer::new();
+        es_w.write_vec(&[rmls::types::ExternalSender {
+            signature_key: vec![0xAA; 7], // wrong length for Ed25519
+            credential: Credential::Basic(b"ds".to_vec()),
+        }])
+        .unwrap();
+        assert_eq!(
+            Group::<P>::create(
+                suite,
+                b"bad-ext-sender".to_vec(),
+                Credential::Basic(b"alice".to_vec()),
+                &s,
+                full_caps(suite),
+                default_lt(),
+                vec![],
+                vec![Extension {
+                    extension_type: Extension::EXTERNAL_SENDERS,
+                    extension_data: es_w.into_bytes(),
+                }],
+                GroupConfig::default(),
+                &mut rng,
+            )
+            .err(),
+            Some(Error::InvalidPublicKey)
+        );
+        // F-30: max_leaf_lifetime enforced at Group::create and inbound Add
+        let cfg = GroupConfig {
+            max_leaf_lifetime: Some(1000),
+            ..Default::default()
+        };
+        assert_eq!(
+            Group::<P>::create(
+                suite,
+                b"max-lt".to_vec(),
+                Credential::Basic(b"alice".to_vec()),
+                &s,
+                full_caps(suite),
+                Lifetime {
+                    not_before: 100,
+                    not_after: 5000, // span 4900 > 1000
+                },
+                vec![],
+                vec![],
+                cfg,
+                &mut rng,
+            )
+            .err(),
+            Some(Error::ExpiredLifetime)
+        );
+        // F-29: expired_peer_leaves detects expired KeyPackage leaves
+        let (a, _b, _, _) = make_pair::<P>(suite, &mut rng, vec![], vec![]);
+        assert!(a.expired_peer_leaves(2000).is_empty());
+        assert_eq!(a.expired_peer_leaves(20_000), vec![0, 1]);
+    }
+
+    // F-38, F-39 & F-40: Unsorted unmerged_leaves rejected on decode; peek_wire_header_exact rejects trailing bytes;
+    // >64 MiB inbound message rejected; SenderData Debug redacts reuse_guard (F-33)
+    {
+        let mut pw = Writer::new();
+        pw.write_opaque(&[0u8; 32]).unwrap();
+        pw.write_opaque(&[]).unwrap();
+        pw.write_u32_vec(&[3, 1]).unwrap(); // unsorted!
+        assert_eq!(
+            <rmls::types::ParentNode as rmls::codec::Decode>::from_bytes(pw.as_slice()).err(),
+            Some(Error::InvalidUnmergedLeaves)
+        );
+
+        let (mut a, _b, _, _) = make_pair::<P>(suite, &mut rng, vec![], vec![]);
+        let mut wire = a
+            .create_application_message(b"hi", vec![], &mut rng)
+            .unwrap();
+        assert!(rmls::framing::peek_wire_header_exact(&wire).is_ok());
+        wire.push(0xFF);
+        assert!(rmls::framing::peek_wire_header(&wire).is_ok());
+        assert_eq!(
+            rmls::framing::peek_wire_header_exact(&wire).err(),
+            Some(Error::TrailingData)
+        );
+
+        let sd = rmls::framing::SenderData {
+            leaf_index: 1,
+            generation: 2,
+            reuse_guard: [0xde, 0xad, 0xbe, 0xef],
+        };
+        let dbg = format!("{sd:?}");
+        assert!(dbg.contains("REDACTED") && !dbg.contains("222"));
+    }
+}
+
+#[test]
+fn audit_7model_p2_code_rustcrypto() {
+    run_p2_code_regressions::<RustCryptoProvider>();
+}
+
+#[cfg(feature = "libcrux-pq")]
+#[test]
+fn audit_7model_p2_code_libcrux_pq() {
+    run_p2_code_regressions::<LibcruxPqProvider>();
 }

@@ -45,8 +45,19 @@ pub fn create_key_package<P: CryptoProvider>(
     kp_extensions: Vec<Extension>,
     rng: &mut impl CryptoRng,
 ) -> Result<(KeyPackage, KeyPackageSecrets)> {
+    if lifetime.not_after <= lifetime.not_before {
+        return Err(Error::ExpiredLifetime);
+    }
     validate_extensions(&leaf_extensions, ExtensionSite::LeafNode)?;
     validate_extensions(&kp_extensions, ExtensionSite::KeyPackage)?;
+    for ext in &kp_extensions {
+        if ext.extension_type > 5
+            && !crate::types::is_rfc9420_grease(ext.extension_type)
+            && !capabilities.extensions.contains(&ext.extension_type)
+        {
+            return Err(Error::UnsupportedExtension(ext.extension_type));
+        }
+    }
 
     let mut init_ikm = SecretArray::<32>::zeroed();
     let mut leaf_ikm = SecretArray::<32>::zeroed();
@@ -416,7 +427,7 @@ pub fn process_welcome<P: CryptoProvider>(
             }
         }
     }
-    validate_tree_capabilities(suite, &gi.group_context.extensions, &tree)?;
+    validate_tree_capabilities::<P>(suite, &gi.group_context.extensions, &tree)?;
 
     let signer_leaf = tree.leaf(gi.signer).ok_or(Error::InvalidWelcome)?;
     let gi_tbs = gi.encode_tbs()?;

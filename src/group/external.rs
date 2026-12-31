@@ -47,6 +47,9 @@ pub struct ExternalCommitOptions<'a> {
     /// Initial monotonic state revision for the resynced/joined group (set to
     /// `previous_group.revision() + 1` on self-resync to preserve snapshot anti-rollback floors!).
     pub initial_revision: u64,
+    /// Optional wall-clock timestamp (seconds) for validating `KeyPackage`-sourced leaf lifetimes
+    /// in the imported `RatchetTree` during External Commit join (`None` skips clock check, F-29).
+    pub now_secs: Option<u64>,
 }
 
 impl<P: CryptoProvider> Group<P> {
@@ -128,6 +131,16 @@ impl<P: CryptoProvider> Group<P> {
             return Err(Error::InvalidTreeHash);
         }
         tree.validate::<P>(suite, &gi.group_context.group_id)?;
+        if let Some(now) = opts.now_secs {
+            for l in 0..tree.n_leaves() {
+                if let Some(leaf) = tree.leaf(l)
+                    && let LeafNodeSource::KeyPackage(lt) = leaf.leaf_node_source
+                    && !lt.is_valid_at(now)
+                {
+                    return Err(Error::ExpiredLifetime);
+                }
+            }
+        }
         let signer_leaf = tree.leaf(gi.signer).ok_or(Error::ExternalCommitError)?;
         verify_with_label::<P>(
             suite,
@@ -280,7 +293,7 @@ impl<P: CryptoProvider> Group<P> {
             return Err(Error::DuplicateKeyInTree);
         }
         new_tree.check_unique_keys()?;
-        validate_tree_capabilities(suite, &applied.new_extensions, &new_tree)?;
+        validate_tree_capabilities::<P>(suite, &applied.new_extensions, &new_tree)?;
 
         let commit = Commit {
             proposals,

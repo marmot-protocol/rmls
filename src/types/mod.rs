@@ -276,22 +276,31 @@ pub const fn is_grease(v: u16) -> bool {
     is_rfc9420_grease(v)
 }
 
-/// Exact 4 Marmot cipher suites (RFC 9420 + draft-ietf-mls-pq-ciphersuites-08).
+/// Exact 4 cipher suites (RFC 9420 + draft-ietf-mls-pq-ciphersuites-08).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u16)]
 pub enum CipherSuite {
     Mls128DhkemX25519Aes128GcmSha256Ed25519 = 0x0001,
     Mls128DhkemX25519Chacha20Poly1305Sha256Ed25519 = 0x0003,
     Mls128XwingAes128GcmSha256Ed25519 = 0x0010,
-    Mls256XwingChacha20Poly1305Sha384MlDsa44 = 0x0020,
+    Mls128XwingChacha20Poly1305Sha384MlDsa44 = 0x0020,
 }
 
 impl CipherSuite {
+    /// Deprecated alias kept for source compatibility with callers written before the
+    /// `draft-ietf-mls-pq-ciphersuites-08` `MLS_128_…` naming alignment (F-25).
+    #[deprecated(
+        note = "Renamed to Mls128XwingChacha20Poly1305Sha384MlDsa44 per draft-ietf-mls-pq-ciphersuites-08"
+    )]
+    #[allow(non_upper_case_globals)]
+    pub const Mls256XwingChacha20Poly1305Sha384MlDsa44: Self =
+        Self::Mls128XwingChacha20Poly1305Sha384MlDsa44;
+
     pub const ALL: [CipherSuite; 4] = [
         Self::Mls128DhkemX25519Aes128GcmSha256Ed25519,
         Self::Mls128DhkemX25519Chacha20Poly1305Sha256Ed25519,
         Self::Mls128XwingAes128GcmSha256Ed25519,
-        Self::Mls256XwingChacha20Poly1305Sha384MlDsa44,
+        Self::Mls128XwingChacha20Poly1305Sha384MlDsa44,
     ];
 
     pub const fn from_u16(v: u16) -> Result<Self> {
@@ -299,7 +308,7 @@ impl CipherSuite {
             0x0001 => Ok(Self::Mls128DhkemX25519Aes128GcmSha256Ed25519),
             0x0003 => Ok(Self::Mls128DhkemX25519Chacha20Poly1305Sha256Ed25519),
             0x0010 => Ok(Self::Mls128XwingAes128GcmSha256Ed25519),
-            0x0020 => Ok(Self::Mls256XwingChacha20Poly1305Sha384MlDsa44),
+            0x0020 => Ok(Self::Mls128XwingChacha20Poly1305Sha384MlDsa44),
             _ => Err(Error::UnsupportedCipherSuite(v)),
         }
     }
@@ -312,7 +321,7 @@ impl CipherSuite {
     #[inline]
     pub const fn hash_len(self) -> usize {
         match self {
-            Self::Mls256XwingChacha20Poly1305Sha384MlDsa44 => 48,
+            Self::Mls128XwingChacha20Poly1305Sha384MlDsa44 => 48,
             _ => 32,
         }
     }
@@ -323,7 +332,7 @@ impl CipherSuite {
             Self::Mls128DhkemX25519Aes128GcmSha256Ed25519
             | Self::Mls128XwingAes128GcmSha256Ed25519 => 16,
             Self::Mls128DhkemX25519Chacha20Poly1305Sha256Ed25519
-            | Self::Mls256XwingChacha20Poly1305Sha384MlDsa44 => 32,
+            | Self::Mls128XwingChacha20Poly1305Sha384MlDsa44 => 32,
         }
     }
 
@@ -343,14 +352,14 @@ impl CipherSuite {
             Self::Mls128DhkemX25519Aes128GcmSha256Ed25519
             | Self::Mls128DhkemX25519Chacha20Poly1305Sha256Ed25519 => 0x0020,
             Self::Mls128XwingAes128GcmSha256Ed25519
-            | Self::Mls256XwingChacha20Poly1305Sha384MlDsa44 => 0x647a,
+            | Self::Mls128XwingChacha20Poly1305Sha384MlDsa44 => 0x647a,
         }
     }
 
     #[inline]
     pub const fn kdf_id(self) -> u16 {
         match self {
-            Self::Mls256XwingChacha20Poly1305Sha384MlDsa44 => 0x0002,
+            Self::Mls128XwingChacha20Poly1305Sha384MlDsa44 => 0x0002,
             _ => 0x0001,
         }
     }
@@ -361,7 +370,7 @@ impl CipherSuite {
             Self::Mls128DhkemX25519Aes128GcmSha256Ed25519
             | Self::Mls128XwingAes128GcmSha256Ed25519 => 0x0001,
             Self::Mls128DhkemX25519Chacha20Poly1305Sha256Ed25519
-            | Self::Mls256XwingChacha20Poly1305Sha384MlDsa44 => 0x0003,
+            | Self::Mls128XwingChacha20Poly1305Sha384MlDsa44 => 0x0003,
         }
     }
 
@@ -370,13 +379,13 @@ impl CipherSuite {
         matches!(
             self,
             Self::Mls128XwingAes128GcmSha256Ed25519
-                | Self::Mls256XwingChacha20Poly1305Sha384MlDsa44
+                | Self::Mls128XwingChacha20Poly1305Sha384MlDsa44
         )
     }
 
     #[inline]
     pub const fn is_mldsa44(self) -> bool {
-        matches!(self, Self::Mls256XwingChacha20Poly1305Sha384MlDsa44)
+        matches!(self, Self::Mls128XwingChacha20Poly1305Sha384MlDsa44)
     }
 
     #[inline]

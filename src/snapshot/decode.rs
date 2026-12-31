@@ -242,7 +242,7 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
     if own_leaf >= tree.n_leaves() {
         return Err(Error::InvalidSnapshot);
     }
-    tree.validate_structure()?;
+    tree.validate_structure_for_suite(suite)?;
     if !ct_eq(
         &tree.compute_and_cache_tree_hash::<P>(suite)?,
         &group_context.tree_hash,

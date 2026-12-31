@@ -207,7 +207,7 @@ fn bench_app_messaging(c: &mut Criterion) {
     let mut group = c.benchmark_group("app_encrypt_decrypt");
     let suites = [
         ("0x0001", CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519),
-        ("0x0020", CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44),
+        ("0x0020", CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44),
     ];
     for (sname, suite) in suites {
         for &n in &[10usize, 100, 500] {
@@ -246,7 +246,7 @@ fn bench_snapshot_and_restore(c: &mut Criterion) {
     let mac_key = [0x42u8; 32];
     let suites = [
         ("0x0001", CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519),
-        ("0x0020", CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44),
+        ("0x0020", CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44),
     ];
     for (sname, suite) in suites {
         for &n in &[10usize, 100, 500] {
@@ -290,7 +290,7 @@ fn bench_commit_and_tree_hash(c: &mut Criterion) {
     group.sample_size(15);
     let suites = [
         ("0x0001", CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519),
-        ("0x0020", CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44),
+        ("0x0020", CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44),
     ];
     for (sname, suite) in suites {
         for &n in &[10usize, 100] {
@@ -405,7 +405,7 @@ fn bench_commit_and_tree_hash(c: &mut Criterion) {
     }
 
     // 4. Batch Welcome benchmarks (100-member & 500-member PQ 0x0020)
-    let pq = CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44;
+    let pq = CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
     for &batch_n in &[100usize, 500] {
         let kps = make_key_packages::<RustCryptoProvider>(pq, batch_n - 1, 700 + batch_n as u64);
         let props: Vec<Proposal> = kps.into_iter().map(|kp| Proposal::Add(Box::new(kp))).collect();
@@ -450,7 +450,7 @@ fn bench_commit_and_tree_hash(c: &mut Criterion) {
 
     #[cfg(feature = "libcrux-pq")]
     {
-        let suite = CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44;
+        let suite = CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
         let (alice_lc, bob_lc) =
             build_exact_n_member_group::<LibcruxPqProvider>(suite, 10, 400, true);
         group.bench_function("0x0020_libcrux_pq_commit_steady_10", |b| {

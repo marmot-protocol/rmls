@@ -350,7 +350,7 @@ fn bench_omls_load(suite_id: u16, n: usize, iters: usize) -> f64 {
 
 fn main() {
     let s1 = CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519;
-    let s2 = CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44;
+    let s2 = CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
 
     println!("=== Head-to-Head Runtime Benchmark: rmls (RustCrypto & LibcruxPq) vs OpenMLS ===");
 

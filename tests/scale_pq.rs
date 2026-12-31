@@ -39,7 +39,7 @@ impl TryRng for ScaleRng {
 impl TryCryptoRng for ScaleRng {}
 
 fn run_pq_scale_test<P: CryptoProvider>(n_members: usize) {
-    let suite = CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44;
+    let suite = CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
     let mut rng = ScaleRng(0x5CA1_E000 + n_members as u64);
     let caps = Capabilities::default_for_suite(suite);
     let lt = Lifetime {
@@ -186,7 +186,7 @@ fn scale_1000_members_pq_libcrux_pq() {
 
 #[test]
 fn generic_mls_ergonomics_welcome_lifetime_reinit_branch_and_external_proposal() {
-    let suite = CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44;
+    let suite = CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
     let mut rng = ScaleRng(0xE060_1234);
     let caps = Capabilities::default_for_suite(suite);
     let lt = Lifetime {

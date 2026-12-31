@@ -8,7 +8,7 @@ use rmls::framing::{
     FramedContentAuthData, FramedContentBody, MlsMessage, MlsMessageBody, PrivateMessage,
     SenderData,
 };
-use rmls::group::{Group, GroupConfig, ProcessedMessage};
+use rmls::group::{Group, GroupConfig, ProcessedMessage, StagedCommit};
 use rmls::proposals::Proposal;
 use rmls::secret_tree::{SecretTree, apply_reuse_guard};
 use rmls::snapshot::decode_snapshot;
@@ -47,19 +47,20 @@ impl TryCryptoRng for FuzzRng {}
 fuzz_target!(|data: &[u8]| {
     let mac_key = [0x42u8; 32];
 
-    // 1a. Untrusted raw Snapshot v2 restore (and strict restore_verified) must never panic
+    // 1a. Untrusted raw Snapshot v2 restore (and strict restore_verified) & StagedCommit::import (F-41)
     if let Ok(restored) = Group::<ActiveProvider>::restore(data, &mac_key, None, 0, 0) {
         let re = restored.snapshot(&mac_key).expect("re-snapshot");
-        assert_eq!(re, data);
+        assert_eq!(re.as_slice(), data);
         let _ = Group::<ActiveProvider>::restore_verified(data, &mac_key, None, 0, 0);
         return;
     }
+    let _ = StagedCommit::<ActiveProvider>::import(data, &mac_key, &[], 0);
+    let _ = StagedCommit::<ActiveProvider>::import_verified(data, &mac_key, &[], 0);
 
-    // 1b. Bypass Snapshot v2 domain-separated HMAC wall so libFuzzer mutates directly into
-    //     TLV decoding, decode_secret_tree, past_epochs, and cross-field validation!
-    //     (Supports both raw payload inputs and mutated full `RMLS` snapshots with trailing 32B MAC.)
-    if !data.is_empty() && data.len() <= 256 * 1024 {
-        let payload = if data.len() > 36 && &data[..4] == b"RMLS" {
+    // 1b. Bypass Snapshot v2 / StagedCommit domain-separated HMAC wall (up to 2 MiB, F-41) so
+    //     libFuzzer mutates directly into TLV decoding, decode_secret_tree, past_epochs, and StagedCommit!
+    if !data.is_empty() && data.len() <= 2 * 1024 * 1024 {
+        let payload = if data.len() > 36 && (&data[..4] == b"RMLS" || &data[..4] == b"RMSC") {
             &data[..data.len() - 32]
         } else {
             data
@@ -71,10 +72,12 @@ fuzz_target!(|data: &[u8]| {
         signed.extend_from_slice(&mac);
         if let Ok(restored) = Group::<ActiveProvider>::restore(&signed, &mac_key, None, 0, 0) {
             let re = restored.snapshot(&mac_key).expect("re-snapshot signed");
-            assert_eq!(re, signed);
+            assert_eq!(re.as_slice(), signed.as_slice());
         }
         let _ = Group::<ActiveProvider>::restore_verified(&signed, &mac_key, None, 0, 0);
-        if data.len() > 64 && &data[..4] == b"RMLS" {
+        let _ = StagedCommit::<ActiveProvider>::import(&signed, &mac_key, &[], 0);
+        let _ = StagedCommit::<ActiveProvider>::import_verified(&signed, &mac_key, &[], 0);
+        if data.len() > 64 && (&data[..4] == b"RMLS" || &data[..4] == b"RMSC") {
             return;
         }
     }

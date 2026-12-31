@@ -79,7 +79,7 @@ pub fn sign_framed_content_cached<P: CryptoProvider>(
     content: FramedContent,
     group_context_bytes: Option<&[u8]>,
     confirmation_tag: Option<Vec<u8>>,
-    cached_sig: &ExpandedSigKey,
+    cached_sig: Option<&ExpandedSigKey>,
     sig_seed: &[u8; 32],
     rng: &mut impl CryptoRng,
 ) -> Result<AuthenticatedContent> {

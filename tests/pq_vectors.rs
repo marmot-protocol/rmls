@@ -54,7 +54,7 @@ impl TryCryptoRng for SliceRng<'_> {}
 
 fn run_pq_kats<P: CryptoProvider>() {
     let s_0010 = CipherSuite::Mls128XwingAes128GcmSha256Ed25519;
-    let s_0020 = CipherSuite::Mls256XwingChacha20Poly1305Sha384MlDsa44;
+    let s_0020 = CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
     let s_0001 = CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519;
 
     // 1. Official IETF `draft-connolly-cfrg-xwing-kem` JSON test vectors (all 3 vectors)

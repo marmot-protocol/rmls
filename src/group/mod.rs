@@ -51,6 +51,10 @@ pub struct GroupConfig {
     /// Whether unauthenticated `Sender::NewMemberProposal` (`Add`) proposals are accepted.
     /// Defaults to `false` so outsiders cannot queue or inject proposals without explicit host opt-in.
     pub allow_new_member_proposals: bool,
+    /// Optional maximum allowed `LeafNode` lifetime span (`not_after - not_before`, RFC 9420 §7.2, F-30).
+    /// When `Some(max_span)`, incoming `KeyPackage` / `Add` lifetimes exceeding `max_span` seconds
+    /// are rejected with `Error::ExpiredLifetime`.
+    pub max_leaf_lifetime: Option<u64>,
 }
 
 impl Default for GroupConfig {
@@ -60,6 +64,7 @@ impl Default for GroupConfig {
             max_past_epochs: 2,
             padding_size: 0,
             allow_new_member_proposals: false,
+            max_leaf_lifetime: None,
         }
     }
 }
@@ -240,9 +245,20 @@ impl<P: CryptoProvider> Group<P> {
         if group_id.is_empty() {
             return Err(Error::GroupIdMismatch);
         }
+        if lifetime.not_after <= lifetime.not_before {
+            return Err(Error::ExpiredLifetime);
+        }
+        if let Some(max_lt) = config.max_leaf_lifetime
+            && lifetime.not_after.saturating_sub(lifetime.not_before) > max_lt
+        {
+            return Err(Error::ExpiredLifetime);
+        }
         config.validate()?;
         validate_extensions(&group_extensions, ExtensionSite::GroupContext)?;
         validate_extensions(&leaf_extensions, ExtensionSite::LeafNode)?;
+        for ext_sender in crate::commit::parse_external_senders(&group_extensions)? {
+            P::validate_sig_key(suite, &ext_sender.signature_key)?;
+        }
 
         let mut leaf_ikm = SecretArray::<32>::zeroed();
         rng.fill_bytes(leaf_ikm.as_mut_array());
@@ -417,7 +433,7 @@ impl<P: CryptoProvider> Group<P> {
         config: GroupConfig,
         psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
     ) -> Result<Self> {
-        Ok(Self::join_from_welcome_inner(
+        let (group, psks) = Self::join_from_welcome_inner(
             welcome_bytes,
             kp,
             kp_secrets,
@@ -426,8 +442,22 @@ impl<P: CryptoProvider> Group<P> {
             initial_revision,
             config,
             psk_lookup,
-        )?
-        .0)
+        )?;
+        // RFC 9420 §11.2–11.3: ReInit & Branch Welcomes MUST use `join_reinit_from_welcome`
+        // or `join_branch_from_welcome` so predecessor parameter & membership checks run (F-26).
+        if psks.iter().any(|p| {
+            matches!(
+                p.psk,
+                crate::types::Psk::Resumption {
+                    usage: crate::types::ResumptionPskUsage::Reinit
+                        | crate::types::ResumptionPskUsage::Branch,
+                    ..
+                }
+            )
+        }) {
+            return Err(Error::ReInitError);
+        }
+        Ok(group)
     }
 
     // --- Accessors ---
@@ -487,6 +517,16 @@ impl<P: CryptoProvider> Group<P> {
     /// Number of active non-blank members in the current epoch.
     pub fn member_count(&self) -> usize {
         self.members().count()
+    }
+    /// Return leaf indices of active members whose `KeyPackage` leaf lifetime is expired at `now_secs`
+    /// (lets hosts inspect/prune idle expired leaves without blocking catch-up Welcome joins, F-29).
+    pub fn expired_peer_leaves(&self, now_secs: u64) -> Vec<u32> {
+        self.members()
+            .filter_map(|(idx, leaf)| match leaf.leaf_node_source {
+                LeafNodeSource::KeyPackage(lt) if !lt.is_valid_at(now_secs) => Some(idx),
+                _ => None,
+            })
+            .collect()
     }
     /// Encode the current `RatchetTree` in RFC 9420 §12.4.3.3 wire format (for out-of-band distribution).
     pub fn export_ratchet_tree(&self) -> Result<Vec<u8>> {
@@ -655,9 +695,15 @@ impl<P: CryptoProvider> Group<P> {
         encode_snapshot_view_with_aad::<P>(&view, storage_mac_key, aad)
     }
 
-    pub(crate) fn expanded_sig_key(&self) -> &ExpandedSigKey {
-        self.cached_sig_key
-            .get_or_init(|| ExpandedSigKey::from_seed(self.suite, self.sig_seed.as_array()))
+    pub(crate) fn expanded_sig_key(&self) -> Option<&ExpandedSigKey> {
+        if P::USES_STANDARD_SIG {
+            Some(
+                self.cached_sig_key
+                    .get_or_init(|| ExpandedSigKey::from_seed(self.suite, self.sig_seed.as_array())),
+            )
+        } else {
+            None
+        }
     }
 
     pub(crate) fn from_snapshot_data(d: SnapshotData, padding_size: usize) -> Self {
@@ -673,6 +719,7 @@ impl<P: CryptoProvider> Group<P> {
                 max_past_epochs: d.max_past_epochs,
                 padding_size,
                 allow_new_member_proposals: d.allow_new_member_proposals,
+                max_leaf_lifetime: None,
             },
             group_context: Arc::new(d.group_context),
             group_context_bytes: gc_bytes,
@@ -692,10 +739,7 @@ impl<P: CryptoProvider> Group<P> {
     }
 
     /// Restore from a locally persisted Snapshot v2 authenticated by `storage_mac_key`
-    /// (the MAC key is the integrity trust boundary). Fast path for mobile/NSE wakes:
-    /// verifies HMAC, header/revision bindings, canonical TLVs, `O(N)` SecretTree erasure,
-    /// own-path private key slots, tree structure, and `tree_hash` while skipping `O(N)`
-    /// peer leaf-signature verification and redundant PQ keypair derivations.
+    /// (the MAC key is the integrity trust boundary). Fast path for mobile/NSE wakes.
     pub fn restore(
         bytes: &[u8],
         storage_mac_key: &[u8; 32],
@@ -703,14 +747,7 @@ impl<P: CryptoProvider> Group<P> {
         min_revision: u64,
         padding_size: usize,
     ) -> Result<Self> {
-        Self::restore_with_aad(
-            bytes,
-            storage_mac_key,
-            &[],
-            expected_group_id,
-            min_revision,
-            padding_size,
-        )
+        Self::restore_with_aad(bytes, storage_mac_key, &[], expected_group_id, min_revision, padding_size)
     }
 
     /// Like `restore`, additionally binding caller-supplied external `aad` into the Snapshot MAC.
@@ -722,13 +759,7 @@ impl<P: CryptoProvider> Group<P> {
         min_revision: u64,
         padding_size: usize,
     ) -> Result<Self> {
-        let d = decode_snapshot_with_aad::<P>(
-            bytes,
-            storage_mac_key,
-            aad,
-            expected_group_id,
-            min_revision,
-        )?;
+        let d = decode_snapshot_with_aad::<P>(bytes, storage_mac_key, aad, expected_group_id, min_revision)?;
         Ok(Self::from_snapshot_data(d, padding_size))
     }
 
@@ -742,14 +773,7 @@ impl<P: CryptoProvider> Group<P> {
         min_revision: u64,
         padding_size: usize,
     ) -> Result<Self> {
-        Self::restore_verified_with_aad(
-            bytes,
-            storage_mac_key,
-            &[],
-            expected_group_id,
-            min_revision,
-            padding_size,
-        )
+        Self::restore_verified_with_aad(bytes, storage_mac_key, &[], expected_group_id, min_revision, padding_size)
     }
 
     /// Like `restore_verified`, additionally binding caller-supplied external `aad` into the MAC.
@@ -761,13 +785,7 @@ impl<P: CryptoProvider> Group<P> {
         min_revision: u64,
         padding_size: usize,
     ) -> Result<Self> {
-        let d = decode_snapshot_verified_with_aad::<P>(
-            bytes,
-            storage_mac_key,
-            aad,
-            expected_group_id,
-            min_revision,
-        )?;
+        let d = decode_snapshot_verified_with_aad::<P>(bytes, storage_mac_key, aad, expected_group_id, min_revision)?;
         Ok(Self::from_snapshot_data(d, padding_size))
     }
 

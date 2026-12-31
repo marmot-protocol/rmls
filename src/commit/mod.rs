@@ -238,12 +238,16 @@ pub fn validate_psk_id(
     Ok(())
 }
 
-/// Verify mutual credential support & capabilities across every non-blank leaf in `tree`.
-pub fn validate_tree_capabilities(
+/// Verify mutual credential support, capabilities, and `external_senders` keys across `tree`.
+pub fn validate_tree_capabilities<P: CryptoProvider>(
     suite: CipherSuite,
     gc_exts: &[Extension],
     tree: &RatchetTree,
 ) -> Result<()> {
+    // RFC 9420 §12.1.8.1: validate every configured ExternalSender signature_key for `suite` (F-37).
+    for ext_sender in parse_external_senders(gc_exts)? {
+        P::validate_sig_key(suite, &ext_sender.signature_key)?;
+    }
     let mut cred_types: Vec<u16> = Vec::new();
     for l in 0..tree.n_leaves() {
         if let Some(leaf) = tree.leaf(l) {
@@ -553,7 +557,7 @@ pub fn apply_commit_proposals<P: CryptoProvider>(
     }
 
     new_tree.check_unique_keys()?;
-    validate_tree_capabilities(suite, &new_extensions, &new_tree)?;
+    validate_tree_capabilities::<P>(suite, &new_extensions, &new_tree)?;
     // RFC 9420 §12.2: every surviving pre-existing member processing this Commit MUST advertise
     // every non-default proposal type (>7); Added and Removed leaves are exempt here
     // (external joiner's own leaf is checked in external/incoming commit handling).

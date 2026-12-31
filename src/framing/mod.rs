@@ -428,9 +428,11 @@ impl Decode for MlsMessage {
     }
 }
 
-/// Fast, zero-crypto wire header peek for mobile NSE wakes:
+/// Fast, zero-crypto **non-canonical routing prefix peek** for mobile NSE wakes:
 /// extracts routing metadata (`wire_format`, `group_id`, `epoch`, `content_type`, `sender`,
-/// `cipher_suite`) without decrypting or loading full group state.
+/// `cipher_suite`) from the message prefix without decoding the remainder or rejecting trailing
+/// bytes (callers MUST still pass the full wire message to `Group::process_message` or
+/// `MlsMessage::from_bytes`, or use `peek_wire_header_exact` for canonical full-frame validation).
 pub fn peek_wire_header(bytes: &[u8]) -> Result<WireHeader> {
     let mut r = Reader::new(bytes);
     let version = ProtocolVersion::decode(&mut r)?;
@@ -507,4 +509,11 @@ pub fn peek_wire_header(bytes: &[u8]) -> Result<WireHeader> {
             })
         }
     }
+}
+
+/// Canonical wire header peek that validates the entire `MLSMessage` framing (rejecting trailing
+/// bytes and malformed tails) before returning `WireHeader` (F-39).
+pub fn peek_wire_header_exact(bytes: &[u8]) -> Result<WireHeader> {
+    let _ = MlsMessage::from_bytes(bytes)?;
+    peek_wire_header(bytes)
 }

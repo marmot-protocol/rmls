@@ -33,10 +33,37 @@ impl RatchetTree {
             match maybe_node.as_deref() {
                 Some(Node::Leaf(_)) if !expect_leaf => return Err(Error::InvalidLeafNode),
                 Some(Node::Parent(_)) if expect_leaf => return Err(Error::InvalidLeafNode),
+                Some(Node::Parent(p))
+                    if p.unmerged_leaves.windows(2).any(|w| w[1] <= w[0]) =>
+                {
+                    return Err(Error::InvalidUnmergedLeaves);
+                }
                 _ => {}
             }
         }
         self.check_unique_keys()
+    }
+
+    /// Fast structural check plus suite-specific HPKE/signature key-length validation (F-40).
+    pub fn validate_structure_for_suite(&self, suite: CipherSuite) -> Result<()> {
+        self.validate_structure()?;
+        let hpke_len = suite.hpke_pk_len();
+        let sig_len = suite.sig_pk_len();
+        for node in self.nodes.iter().flatten() {
+            match node.as_ref() {
+                Node::Leaf(l) => {
+                    if l.encryption_key.len() != hpke_len || l.signature_key.len() != sig_len {
+                        return Err(Error::InvalidKeyLength);
+                    }
+                }
+                Node::Parent(p) => {
+                    if p.encryption_key.len() != hpke_len {
+                        return Err(Error::InvalidKeyLength);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Verify tree-wide encryption-key (leaves + parents) and signature-key (leaves) uniqueness.

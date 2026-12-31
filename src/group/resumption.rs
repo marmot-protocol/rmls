@@ -1,4 +1,4 @@
-//! RFC 9420 §12.1.5 / §12.4.3.3 `ReInit`/`Branch` resumption helpers and §12.1.8.1 external proposals.
+//! RFC 9420 §11.2–§11.3 / §12.1.5 `ReInit`/`Branch` resumption helpers and §12.1.8.1 external proposals.
 
 use std::collections::{HashMap, HashSet};
 use rand_core::CryptoRng;
@@ -384,6 +384,32 @@ impl<P: CryptoProvider> Group<P> {
         config: GroupConfig,
         identity_matcher: Option<&CredentialMatcher<'_>>,
     ) -> Result<Self> {
+        let (g, _matched_epoch) = Self::join_branch_from_welcome_with_epoch(
+            predecessor,
+            welcome_bytes,
+            kp,
+            kp_secrets,
+            external_tree,
+            now_secs,
+            config,
+            identity_matcher,
+        )?;
+        Ok(g)
+    }
+
+    /// Join a `Branch` successor group from `Welcome`, returning `(branched_group, matched_parent_epoch)`
+    /// so callers can inspect or restrict past-epoch branches (F-28).
+    #[allow(clippy::too_many_arguments)]
+    pub fn join_branch_from_welcome_with_epoch(
+        predecessor: &Self,
+        welcome_bytes: &[u8],
+        kp: &KeyPackage,
+        kp_secrets: &KeyPackageSecrets,
+        external_tree: Option<RatchetTree>,
+        now_secs: Option<u64>,
+        config: GroupConfig,
+        identity_matcher: Option<&CredentialMatcher<'_>>,
+    ) -> Result<(Self, u64)> {
         predecessor.check_active()?;
         let rpsk = predecessor.resumption_psk()?;
         let (g, psks) = Self::join_from_welcome_inner(
@@ -453,11 +479,7 @@ impl<P: CryptoProvider> Group<P> {
                 return Err(Error::ReInitError);
             }
         }
-        let successors: Vec<&Credential> = g.members().map(|(_, l)| &l.credential).collect();
-        if !all_parents_present(&parent_list, &successors, identity_matcher) {
-            return Err(Error::ReInitError);
-        }
-        Ok(g)
+        Ok((g, matched_epoch))
     }
 
     /// Create a signed RFC 9420 §12.1.8.1 external proposal (`Sender::External(sender_index)`).

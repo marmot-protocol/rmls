@@ -9,7 +9,7 @@ use crate::types::{CipherSuite, Error, HpkeCiphertext, Result, SecretArray, Secr
 
 const XWING_LABEL: &[u8; 6] = b"\\.//^\\";
 
-/// Build the 10-byte KEM suite ID `"KEM" || kem_id` (used inside LabeledExtract/Expand).
+/// Build the 5-byte KEM suite ID `"KEM" || kem_id` (used inside LabeledExtract/Expand).
 fn kem_suite_id(suite: CipherSuite) -> [u8; 5] {
     let id = suite.kem_id().to_be_bytes();
     [b'K', b'E', b'M', id[0], id[1]]
