@@ -258,7 +258,7 @@ fuzz_target!(|data: &[u8]| {
 
     let b_snap = bob.snapshot(&mac_key).expect("bob snap");
     // Tampered snapshot rejected
-    let mut bad_snap = b_snap.clone();
+    let mut bad_snap = b_snap.as_slice().to_vec();
     let bad_idx = flip % bad_snap.len();
     bad_snap[bad_idx] ^= 0x80;
     assert!(Group::<ActiveProvider>::restore(&bad_snap, &mac_key, None, 0, 0).is_err());

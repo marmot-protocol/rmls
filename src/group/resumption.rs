@@ -190,12 +190,6 @@ impl<P: CryptoProvider> Group<P> {
                         return Err(Error::ReInitError);
                     }
                 }
-                let mut successors = Vec::with_capacity(1 + member_key_packages.len());
-                successors.push(&creator_credential);
-                successors.extend(member_key_packages.iter().map(|kp| &kp.leaf_node.credential));
-                if !all_parents_present(&parent_list, &successors, identity_matcher) {
-                    return Err(Error::ReInitError);
-                }
             }
         }
 
