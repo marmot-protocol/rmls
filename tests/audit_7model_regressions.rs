@@ -2543,3 +2543,369 @@ fn audit_debug_redaction_and_eviction_rustcrypto() {
 fn audit_debug_redaction_and_eviction_libcrux_pq() {
     run_debug_redaction_and_eviction_regressions::<LibcruxPqProvider>();
 }
+
+fn run_mdk2_apis_and_triage_regressions<P: CryptoProvider>() {
+    let mut rng = DetRng(0x4D44_4B32_0001);
+    let no_psks = |_: &PreSharedKeyId| None;
+    let pq_suite = CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
+
+    // 1. FIPS 204 ML-DSA-44 signing/verification with explicit context string (ctx.len() <= 255)
+    {
+        use rmls::crypto::{
+            MLDSA44_MAX_CONTEXT_LEN, mldsa44_public_key_from_seed, mldsa44_sign_with_context,
+            mldsa44_verify_with_context,
+        };
+        let mut seed = [0u8; 32];
+        rng.fill_bytes(&mut seed);
+        let pk = mldsa44_public_key_from_seed(&seed);
+        assert_eq!(pk.len(), 1312);
+        assert_eq!(pk, P::sig_public_key(pq_suite, &seed));
+
+        let msg = b"mdk2-0x8011-hybrid-account-identity-proof";
+        for ctx in [
+            &b""[..],
+            &b"x"[..],
+            &b"mdk-hybrid-identity-v1"[..],
+            &[0xA5u8; MLDSA44_MAX_CONTEXT_LEN][..],
+        ] {
+            let sig = mldsa44_sign_with_context(&seed, msg, ctx, &mut rng).unwrap();
+            assert_eq!(sig.len(), 2420);
+            mldsa44_verify_with_context(&pk, msg, ctx, &sig).unwrap();
+            // Wrong context MUST fail (domain separation)
+            let wrong_ctx = if ctx.is_empty() { &b"other"[..] } else { &b""[..] };
+            assert_eq!(
+                mldsa44_verify_with_context(&pk, msg, wrong_ctx, &sig).err(),
+                Some(Error::InvalidSignature)
+            );
+            // Wrong message MUST fail
+            assert_eq!(
+                mldsa44_verify_with_context(&pk, b"tampered", ctx, &sig).err(),
+                Some(Error::InvalidSignature)
+            );
+            // Tampered signature byte MUST fail
+            let mut bad_sig = sig.clone();
+            bad_sig[10] ^= 0x01;
+            assert_eq!(
+                mldsa44_verify_with_context(&pk, msg, ctx, &bad_sig).err(),
+                Some(Error::InvalidSignature)
+            );
+            // Empty context interoperates identically with P::verify_raw / P::sign_raw
+            if ctx.is_empty() {
+                P::verify_raw(pq_suite, &pk, msg, &sig).unwrap();
+                let raw_sig = P::sign_raw(pq_suite, &seed, msg, &mut rng).unwrap();
+                mldsa44_verify_with_context(&pk, msg, &[], &raw_sig).unwrap();
+            }
+        }
+
+        // > 255-byte context MUST be rejected with LimitExceeded on both sign & verify
+        let too_long_ctx = [0x5Au8; MLDSA44_MAX_CONTEXT_LEN + 1];
+        assert_eq!(
+            mldsa44_sign_with_context(&seed, msg, &too_long_ctx, &mut rng).err(),
+            Some(Error::LimitExceeded)
+        );
+        let dummy_sig = vec![0u8; 2420];
+        assert_eq!(
+            mldsa44_verify_with_context(&pk, msg, &too_long_ctx, &dummy_sig).err(),
+            Some(Error::LimitExceeded)
+        );
+        // Invalid pk / sig lengths rejected cleanly
+        assert_eq!(
+            mldsa44_verify_with_context(&pk[..1311], msg, b"ctx", &dummy_sig).err(),
+            Some(Error::InvalidPublicKey)
+        );
+        assert_eq!(
+            mldsa44_verify_with_context(&pk, msg, b"ctx", &dummy_sig[..2419]).err(),
+            Some(Error::InvalidSignature)
+        );
+    }
+
+    // 2. Tree-less Welcome (CommitOptions::omit_welcome_ratchet_tree) across 0x0001 and 0x0020
+    for suite in [
+        CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519,
+        pq_suite,
+    ] {
+        let mut a_seed = [0u8; 32];
+        rng.fill_bytes(&mut a_seed);
+        let mut alice = Group::<P>::create(
+            suite,
+            format!("oob-tree-{:#06x}", suite.id()).into_bytes(),
+            Credential::Basic(b"alice".to_vec()),
+            &a_seed,
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            GroupConfig::default(),
+            &mut rng,
+        )
+        .unwrap();
+
+        // Populate 11 members so the PQ ratchet tree is > 60 KiB
+        let mut init_kps = Vec::new();
+        for i in 0..10u8 {
+            let mut s = [0u8; 32];
+            rng.fill_bytes(&mut s);
+            let (kp, _) = Group::<P>::create_key_package(
+                suite,
+                Credential::Basic(vec![b'm', i]),
+                &s,
+                full_caps(suite),
+                default_lt(),
+                vec![],
+                vec![],
+                &mut rng,
+            )
+            .unwrap();
+            init_kps.push(Proposal::Add(Box::new(kp)));
+        }
+        let st_init = alice
+            .create_commit(init_kps, false, vec![], false, Some(2000), &no_psks, &mut rng)
+            .unwrap();
+        let inline_welcome_len = st_init.welcome.as_ref().unwrap().len();
+        alice.merge_staged_commit(st_init).unwrap();
+
+        // Now add a 12th member with omit_welcome_ratchet_tree = true!
+        let mut j_seed = [0u8; 32];
+        rng.fill_bytes(&mut j_seed);
+        let (joiner_kp, joiner_sec) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"joiner-oob".to_vec()),
+            &j_seed,
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        let st_oob = alice
+            .create_commit_with_options(
+                vec![Proposal::Add(Box::new(joiner_kp.clone()))],
+                false,
+                vec![],
+                false,
+                Some(2000),
+                rmls::group::CommitOptions {
+                    app_processor: None,
+                    omit_welcome_ratchet_tree: true,
+                },
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        let oob_welcome = st_oob.welcome.clone().unwrap();
+        let staged_tree_bytes = st_oob.export_ratchet_tree().unwrap().unwrap();
+        // GroupInfo MUST NOT contain Extension::RATCHET_TREE
+        let gi_msg =
+            rmls::framing::MlsMessage::from_bytes(st_oob.group_info.as_ref().unwrap()).unwrap();
+        let rmls::framing::MlsMessageBody::GroupInfo(gi) = gi_msg.body else {
+            panic!("expected GroupInfo");
+        };
+        assert!(
+            rmls::extensions::find_extension(&gi.extensions, Extension::RATCHET_TREE).is_none(),
+            "tree-less Welcome GroupInfo must omit RATCHET_TREE extension"
+        );
+        if suite.is_mldsa44() {
+            assert!(
+                oob_welcome.len() * 5 < inline_welcome_len,
+                "tree-less PQ Welcome ({}) must be dramatically smaller than inline ({})",
+                oob_welcome.len(),
+                inline_welcome_len
+            );
+        } else {
+            assert!(oob_welcome.len() < inline_welcome_len);
+        }
+        alice.merge_staged_commit(st_oob).unwrap();
+        assert_eq!(staged_tree_bytes, alice.export_ratchet_tree().unwrap());
+
+        // Joining a tree-less Welcome WITHOUT external_tree MUST fail with InvalidWelcome
+        assert_eq!(
+            Group::<P>::join_from_welcome_at(
+                &oob_welcome,
+                &joiner_kp,
+                &joiner_sec,
+                None,
+                Some(2000),
+                GroupConfig::default(),
+                &no_psks,
+            )
+            .err(),
+            Some(Error::InvalidWelcome)
+        );
+        // Joining WITH external RatchetTree::decode_wire(&staged_tree_bytes) MUST succeed!
+        let ext_tree = rmls::tree::RatchetTree::decode_wire(&staged_tree_bytes).unwrap();
+        let mut joiner = Group::<P>::join_from_welcome_at(
+            &oob_welcome,
+            &joiner_kp,
+            &joiner_sec,
+            Some(ext_tree),
+            Some(2000),
+            GroupConfig::default(),
+            &no_psks,
+        )
+        .unwrap();
+        assert_eq!(
+            joiner.epoch_authenticator().unwrap(),
+            alice.epoch_authenticator().unwrap()
+        );
+        let msg = alice
+            .create_application_message(b"welcome-oob-works", vec![], &mut rng)
+            .unwrap();
+        let ProcessedMessage::Application { plaintext, .. } = joiner
+            .process_message(&msg, Some(2000), &no_psks)
+            .unwrap()
+        else {
+            panic!("expected app");
+        };
+        assert_eq!(plaintext, b"welcome-oob-works");
+    }
+
+    // 3. #30 & #43: process_message_detailed exposes out-of-order & delayed past-epoch generations
+    //    for draft-11 AppAck + content_media_types, and deferred duplicate-Add sets on queued Update
+    {
+        let media_dict = encode_dictionary(&[
+            ComponentData {
+                component_id: COMP_APP_COMPONENTS,
+                data: encode_component_list(&[COMP_CONTENT_MEDIA_TYPES]).unwrap(),
+            },
+            ComponentData {
+                component_id: COMP_CONTENT_MEDIA_TYPES,
+                data: encode_media_type_list(&[(b"text/plain", &[])]).unwrap(),
+            },
+        ])
+        .unwrap();
+        let leaf_media = vec![Extension {
+            extension_type: Extension::APP_DATA_DICTIONARY,
+            extension_data: encode_dictionary(&[ComponentData {
+                component_id: COMP_APP_COMPONENTS,
+                data: encode_component_list(&[COMP_CONTENT_MEDIA_TYPES]).unwrap(),
+            }])
+            .unwrap(),
+        }];
+        let gc_media = vec![Extension {
+            extension_type: Extension::APP_DATA_DICTIONARY,
+            extension_data: media_dict,
+        }];
+        let (mut alice, mut bob, _, _) = make_pair::<P>(pq_suite, &mut rng, leaf_media, gc_media);
+
+        let m0 = alice.create_application_message(b"text/plain:0", vec![], &mut rng).unwrap();
+        let m1 = alice.create_application_message(b"text/plain:1", vec![], &mut rng).unwrap();
+        let m2 = alice.create_application_message(b"text/plain:2", vec![], &mut rng).unwrap();
+
+        // Out-of-order receive via process_message_detailed reports exact generations 2, 0, 1!
+        let r2 = bob
+            .process_message_detailed(&m2, Some(2000), ProcessMessageOptions::default(), &no_psks)
+            .unwrap();
+        assert_eq!(r2.generation, Some(2));
+        let r0 = bob
+            .process_message_detailed(&m0, Some(2000), ProcessMessageOptions::default(), &no_psks)
+            .unwrap();
+        assert_eq!(r0.generation, Some(0));
+
+        // Bob sends AppAck via AppEphemeral acknowledging generation range 0..=2 (after m1 arrives)
+        let r1 = bob
+            .process_message_detailed(&m1, Some(2000), ProcessMessageOptions::default(), &no_psks)
+            .unwrap();
+        assert_eq!(r1.generation, Some(1));
+        let ack_data = encode_app_ack(&[MessageRange {
+            sender: 0,
+            first_generation: 0,
+            last_generation: 2,
+        }])
+        .unwrap();
+        let (ack_wire, _) = bob
+            .send_proposal(
+                Proposal::AppEphemeral {
+                    component_id: COMP_APP_ACK,
+                    data: ack_data.clone(),
+                },
+                vec![],
+                true,
+                &mut rng,
+            )
+            .unwrap();
+        let a_prop = alice
+            .process_message_detailed(&ack_wire, Some(2000), ProcessMessageOptions::default(), &no_psks)
+            .unwrap();
+        assert_eq!(a_prop.generation, Some(0));
+
+        // Also queue an Update from Bob (testing #43 deferred duplicate-Add sets with non-Add queue!)
+        let (upd_wire, _) = bob
+            .propose_update(None, None, None, vec![], false, &mut rng)
+            .unwrap();
+        let a_upd = alice
+            .process_message_detailed(&upd_wire, Some(2000), ProcessMessageOptions::default(), &no_psks)
+            .unwrap();
+        assert_eq!(a_upd.generation, None); // PublicMessage has no sender ratchet generation
+
+        // Hold an extra app message from epoch 1 to verify delayed past-epoch generation reporting
+        let m3_delayed = bob
+            .create_application_message(b"delayed-ep1", vec![], &mut rng);
+        assert!(m3_delayed.is_err()); // pending proposals block app send as expected
+
+        let st = alice
+            .create_commit(vec![], true, vec![], false, Some(2000), &no_psks, &mut rng)
+            .unwrap();
+        assert_eq!(st.ephemerals, vec![(COMP_APP_ACK, ack_data.clone())]);
+        let decoded_ranges = rmls::extensions::decode_app_ack(&st.ephemerals[0].1).unwrap();
+        assert_eq!(
+            decoded_ranges,
+            vec![MessageRange {
+                sender: 0,
+                first_generation: 0,
+                last_generation: 2,
+            }]
+        );
+        let cw = st.commit_message.clone().unwrap();
+        alice.merge_staged_commit(st).unwrap();
+        let b_st = bob
+            .process_message_detailed(&cw, Some(2000), ProcessMessageOptions::default(), &no_psks)
+            .unwrap();
+        assert_eq!(b_st.generation, None);
+        let ProcessedMessage::StagedCommit(bst) = b_st.message else {
+            panic!("expected commit");
+        };
+        bob.merge_staged_commit(*bst).unwrap();
+        assert_eq!(
+            alice.epoch_authenticator().unwrap(),
+            bob.epoch_authenticator().unwrap()
+        );
+
+        // Verify delayed past-epoch PrivateMessage also reports exact generation via process_message_detailed
+        let ep2_msg = alice
+            .create_application_message(b"delayed-ep2", vec![], &mut rng)
+            .unwrap();
+        let st_ep3 = alice
+            .create_commit(vec![], true, vec![], false, Some(2000), &no_psks, &mut rng)
+            .unwrap();
+        let cw_ep3 = st_ep3.commit_message.clone().unwrap();
+        alice.merge_staged_commit(st_ep3).unwrap();
+        let ProcessedMessage::StagedCommit(bst3) = bob
+            .process_message(&cw_ep3, Some(2000), &no_psks)
+            .unwrap()
+        else {
+            panic!("expected ep3 commit");
+        };
+        bob.merge_staged_commit(*bst3).unwrap();
+        let delayed_rx = bob
+            .process_message_detailed(
+                &ep2_msg,
+                Some(2000),
+                ProcessMessageOptions::default(),
+                &no_psks,
+            )
+            .unwrap();
+        assert_eq!(delayed_rx.generation, Some(0));
+    }
+}
+
+#[test]
+fn audit_mdk2_apis_and_triage_rustcrypto() {
+    run_mdk2_apis_and_triage_regressions::<RustCryptoProvider>();
+}
+
+#[cfg(feature = "libcrux-pq")]
+#[test]
+fn audit_mdk2_apis_and_triage_libcrux_pq() {
+    run_mdk2_apis_and_triage_regressions::<LibcruxPqProvider>();
+}

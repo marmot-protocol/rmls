@@ -30,6 +30,30 @@ use crate::types::{
 use super::select::select_and_apply_commit_proposals;
 use super::{Group, StagedCommit};
 
+/// Optional parameters for `Group::create_commit_with_options`.
+#[derive(Default)]
+pub struct CommitOptions<'a> {
+    /// Optional draft-11 §§4.7–4.8 `AppComponentProcessor` callback for `AppDataUpdate`.
+    pub app_processor: Option<&'a AppComponentProcessor<'a>>,
+    /// When `true`, omit the inline RFC 9420 §12.4.3.3 `ratchet_tree` extension from the emitted
+    /// `Welcome`'s `GroupInfo` (and `StagedCommit::group_info`) so the host can distribute the
+    /// ratchet tree out-of-band (e.g. via [`StagedCommit::export_ratchet_tree`] or
+    /// [`Group::export_ratchet_tree`]). Defaults to `false` (embeds inline `ratchet_tree`).
+    pub omit_welcome_ratchet_tree: bool,
+}
+
+impl<P: CryptoProvider> StagedCommit<P> {
+    /// Encode the post-commit `RatchetTree` in RFC 9420 §12.4.3.3 wire format BEFORE calling
+    /// `merge_staged_commit` (for out-of-band ratchet-tree delivery alongside a tree-less
+    /// `Welcome`). Returns `Ok(None)` when `self.self_removed()` is true.
+    pub fn export_ratchet_tree(&self) -> Result<Option<Vec<u8>>> {
+        match &self.next_group {
+            Some(g) => Ok(Some(g.export_ratchet_tree()?)),
+            None => Ok(None),
+        }
+    }
+}
+
 impl<P: CryptoProvider> Group<P> {
     /// Encrypt an application message as `MLSMessage(PrivateMessage)`.
     /// Validate-first: checks not suspended, no pending proposals, SafeAAD, and revision overflow
@@ -353,6 +377,36 @@ impl<P: CryptoProvider> Group<P> {
         psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
         rng: &mut impl CryptoRng,
     ) -> Result<StagedCommit<P>> {
+        self.create_commit_with_options(
+            inline_proposals,
+            include_pending,
+            authenticated_data,
+            as_private,
+            now_secs,
+            CommitOptions {
+                app_processor: processor,
+                omit_welcome_ratchet_tree: false,
+            },
+            psk_lookup,
+            rng,
+        )
+    }
+
+    /// Stage a public or private Commit with explicit [`CommitOptions`] (supporting optional
+    /// draft-11 `AppComponentProcessor` and opting out of inline `ratchet_tree` in `Welcome`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_commit_with_options(
+        &mut self,
+        inline_proposals: Vec<Proposal>,
+        include_pending: bool,
+        authenticated_data: Vec<u8>,
+        as_private: bool,
+        now_secs: Option<u64>,
+        opts: CommitOptions<'_>,
+        psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
+        rng: &mut impl CryptoRng,
+    ) -> Result<StagedCommit<P>> {
+        let processor = opts.app_processor;
         self.check_active()?;
         validate_message_aad(&self.group_context.extensions, &authenticated_data)?;
         let next_rev = self.revision.checked_add(1).ok_or(Error::RevisionOverflow)?;
@@ -479,7 +533,7 @@ impl<P: CryptoProvider> Group<P> {
                 new_epoch_secrets_full.external_secret.as_slice(),
                 confirmation_tag.clone(),
                 self.own_leaf,
-                true,
+                !opts.omit_welcome_ratchet_tree,
                 true,
                 self.sig_seed.as_array(),
                 rng,

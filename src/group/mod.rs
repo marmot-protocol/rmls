@@ -7,7 +7,8 @@ mod resumption;
 mod select;
 
 pub use external::{CredentialMatcher, ExternalCommitOptions};
-pub use incoming::ProcessMessageOptions;
+pub use incoming::{ProcessMessageOptions, ReceivedMessage};
+pub use outbound::CommitOptions;
 
 use core::marker::PhantomData;
 use std::sync::{Arc, OnceLock};

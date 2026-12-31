@@ -173,30 +173,33 @@ pub(crate) fn select_and_apply_commit_proposals<P: CryptoProvider>(
         }
     }
 
-    // Track active tree keys (excluding removed leaves) + inline Adds for duplicate-Add filtering
+    // Track active tree keys + inline Adds ONLY when a queued Add exists (avoids ~3.5 MiB of key
+    // copies on 1,000-member non-Add commits with include_pending = true, #43).
     let mut active_eks: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut active_sks: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut active_init_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for (idx, maybe_node) in tree.nodes().iter().enumerate() {
-        match maybe_node.as_deref() {
-            Some(Node::Leaf(l)) => {
-                let leaf_i = (idx / 2) as u32;
-                if !removed_targets.contains(&leaf_i) {
-                    active_eks.insert(l.encryption_key.clone());
-                    active_sks.insert(l.signature_key.clone());
+    if !inline_has_reinit && pending.iter().any(|p| matches!(p.proposal, Proposal::Add(_))) {
+        for (idx, maybe_node) in tree.nodes().iter().enumerate() {
+            match maybe_node.as_deref() {
+                Some(Node::Leaf(l)) => {
+                    let leaf_i = (idx / 2) as u32;
+                    if !removed_targets.contains(&leaf_i) {
+                        active_eks.insert(l.encryption_key.clone());
+                        active_sks.insert(l.signature_key.clone());
+                    }
                 }
+                Some(Node::Parent(p)) => {
+                    active_eks.insert(p.encryption_key.clone());
+                }
+                None => {}
             }
-            Some(Node::Parent(p)) => {
-                active_eks.insert(p.encryption_key.clone());
-            }
-            None => {}
         }
-    }
-    for p in &effective_inline {
-        if let Proposal::Add(kp) = p {
-            active_eks.insert(kp.leaf_node.encryption_key.clone());
-            active_sks.insert(kp.leaf_node.signature_key.clone());
-            active_init_keys.insert(kp.init_key.clone());
+        for p in &effective_inline {
+            if let Proposal::Add(kp) = p {
+                active_eks.insert(kp.leaf_node.encryption_key.clone());
+                active_sks.insert(kp.leaf_node.signature_key.clone());
+                active_init_keys.insert(kp.init_key.clone());
+            }
         }
     }
 

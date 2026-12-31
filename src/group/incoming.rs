@@ -27,6 +27,14 @@ use crate::types::{ContentType, Error, PreSharedKeyId, Result, SecretBytes, Send
 
 use super::{CredentialMatcher, Group, ProcessedMessage, StagedCommit};
 
+/// Result of [`Group::process_message_detailed`], pairing `ProcessedMessage` with the decrypted
+/// `PrivateMessage` sender-ratchet `generation` (for draft-11 §6.1 `AppAck` message ranges;
+/// `None` for `PublicMessage` frames).
+pub struct ReceivedMessage<P: CryptoProvider> {
+    pub message: ProcessedMessage<P>,
+    pub generation: Option<u32>,
+}
+
 /// Optional receiver-side hooks for `Group::process_message_with_options`.
 #[derive(Default)]
 pub struct ProcessMessageOptions<'a> {
@@ -85,14 +93,29 @@ impl<P: CryptoProvider> Group<P> {
         opts: ProcessMessageOptions<'_>,
         psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
     ) -> Result<ProcessedMessage<P>> {
+        self.process_message_detailed(wire_bytes, now_secs, opts, psk_lookup)
+            .map(|r| r.message)
+    }
+
+    /// Process an incoming wire `MLSMessage` and also return the decrypted `PrivateMessage`
+    /// sender-ratchet `generation` (`Some(gen)` for `PrivateMessage`, `None` for `PublicMessage`),
+    /// enabling draft-11 §6.1 `AppAck` `MessageRange` tracking without changing `ProcessedMessage`.
+    pub fn process_message_detailed(
+        &mut self,
+        wire_bytes: &[u8],
+        now_secs: Option<u64>,
+        opts: ProcessMessageOptions<'_>,
+        psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
+    ) -> Result<ReceivedMessage<P>> {
         if wire_bytes.len() > crate::tree::MAX_TREE_WIRE_BYTES {
             return Err(Error::LimitExceeded);
         }
         let msg = MlsMessage::from_bytes(wire_bytes)?;
         match msg.body {
-            MlsMessageBody::PublicMessage(pm) => {
-                self.process_public_message(*pm, now_secs, opts, psk_lookup)
-            }
+            MlsMessageBody::PublicMessage(pm) => Ok(ReceivedMessage {
+                message: self.process_public_message(*pm, now_secs, opts, psk_lookup)?,
+                generation: None,
+            }),
             MlsMessageBody::PrivateMessage(pm) => {
                 self.process_private_message(*pm, now_secs, opts, psk_lookup)
             }
@@ -178,7 +201,7 @@ impl<P: CryptoProvider> Group<P> {
         now_secs: Option<u64>,
         opts: ProcessMessageOptions<'_>,
         psk_lookup: &dyn Fn(&PreSharedKeyId) -> Option<SecretBytes>,
-    ) -> Result<ProcessedMessage<P>> {
+    ) -> Result<ReceivedMessage<P>> {
         if self.evicted {
             return Err(Error::GroupEvicted);
         }
@@ -228,11 +251,14 @@ impl<P: CryptoProvider> Group<P> {
                 return Err(e);
             }
             self.revision = next_rev;
-            return Ok(ProcessedMessage::Application {
-                sender_leaf: unprot.sender_data.leaf_index,
-                epoch: pm.epoch,
-                authenticated_data: unprot.auth_content.content.authenticated_data,
-                plaintext,
+            return Ok(ReceivedMessage {
+                message: ProcessedMessage::Application {
+                    sender_leaf: unprot.sender_data.leaf_index,
+                    epoch: pm.epoch,
+                    authenticated_data: unprot.auth_content.content.authenticated_data,
+                    plaintext,
+                },
+                generation: Some(unprot.sender_data.generation),
             });
         }
 
@@ -257,6 +283,7 @@ impl<P: CryptoProvider> Group<P> {
             Some(self.own_leaf),
         )?;
 
+        let generation = Some(unprot.sender_data.generation);
         match unprot.auth_content.content.body {
             FramedContentBody::Application(mut plaintext) => {
                 let next_rev = match self.revision.checked_add(1) {
@@ -271,11 +298,14 @@ impl<P: CryptoProvider> Group<P> {
                     return Err(e);
                 }
                 self.revision = next_rev;
-                Ok(ProcessedMessage::Application {
-                    sender_leaf: unprot.sender_data.leaf_index,
-                    epoch: pm.epoch,
-                    authenticated_data: unprot.auth_content.content.authenticated_data,
-                    plaintext,
+                Ok(ReceivedMessage {
+                    message: ProcessedMessage::Application {
+                        sender_leaf: unprot.sender_data.leaf_index,
+                        epoch: pm.epoch,
+                        authenticated_data: unprot.auth_content.content.authenticated_data,
+                        plaintext,
+                    },
+                    generation,
                 })
             }
             FramedContentBody::Proposal(ref prop) => {
@@ -306,10 +336,13 @@ impl<P: CryptoProvider> Group<P> {
                     .commit_receive_key::<P>(unprot.ratchet_plan)?;
                 self.queue.push_checked(item);
                 self.revision = next_rev;
-                Ok(ProcessedMessage::Proposal {
-                    sender: unprot.auth_content.content.sender,
-                    reference,
-                    proposal: (**prop).clone(),
+                Ok(ReceivedMessage {
+                    message: ProcessedMessage::Proposal {
+                        sender: unprot.auth_content.content.sender,
+                        reference,
+                        proposal: (**prop).clone(),
+                    },
+                    generation,
                 })
             }
             FramedContentBody::Commit(ref commit) => {
@@ -329,7 +362,10 @@ impl<P: CryptoProvider> Group<P> {
                 self.secret_tree
                     .commit_receive_key::<P>(unprot.ratchet_plan)?;
                 self.revision = recv_rev;
-                Ok(ProcessedMessage::StagedCommit(Box::new(staged)))
+                Ok(ReceivedMessage {
+                    message: ProcessedMessage::StagedCommit(Box::new(staged)),
+                    generation,
+                })
             }
         }
     }

@@ -534,30 +534,50 @@ fn x25519_dh_impl(sk: &[u8; 32], pk: &[u8; 32]) -> Result<SecretArray<32>> {
     Ok(out)
 }
 
+/// Maximum FIPS 204 §5.2 ML-DSA-44 context string length in bytes (`0..=255`).
+pub const MLDSA44_MAX_CONTEXT_LEN: usize = 255;
+
+/// Derive the canonical 1,312-byte FIPS 204 ML-DSA-44 public verifying key from a 32-byte seed.
 #[inline(never)]
-fn mldsa44_pk_from_seed(seed32: &[u8; 32]) -> Vec<u8> {
+pub fn mldsa44_public_key_from_seed(seed32: &[u8; 32]) -> Vec<u8> {
     let sk = Box::new(MlDsaSk::<MlDsa44>::from_seed(seed32.into()));
     sk.verifying_key().encode().to_vec()
 }
 
+/// Sign `msg` under FIPS 204 Algorithm 2 pure ML-DSA-44 (hedged randomized) with an explicit
+/// domain-separation context string `ctx` (`ctx.len() <= 255`), returning the 2,420-byte signature.
+/// Returns `Error::LimitExceeded` if `ctx.len() > MLDSA44_MAX_CONTEXT_LEN`.
 #[inline(never)]
-fn mldsa44_sign(seed32: &[u8; 32], msg: &[u8], rng: &mut impl CryptoRng) -> Result<Vec<u8>> {
+pub fn mldsa44_sign_with_context(
+    seed32: &[u8; 32],
+    msg: &[u8],
+    ctx: &[u8],
+    rng: &mut impl CryptoRng,
+) -> Result<Vec<u8>> {
+    if ctx.len() > MLDSA44_MAX_CONTEXT_LEN {
+        return Err(Error::LimitExceeded);
+    }
     let sk = Box::new(MlDsaSk::<MlDsa44>::from_seed(seed32.into()));
-    // FIPS 204 Algorithm 2 pure ML-DSA with empty context via fallible sign_randomized (F-34).
     let sig = sk
         .expanded_key()
-        .sign_randomized(msg, &[], rng)
+        .sign_randomized(msg, ctx, rng)
         .map_err(|_| Error::CryptoError)?;
     Ok(sig.encode().to_vec())
 }
 
+/// Verify a 2,420-byte FIPS 204 ML-DSA-44 signature over `(msg, ctx)` against a 1,312-byte
+/// public verifying key `pk` (`ctx.len() <= 255`).
+/// Returns `Error::LimitExceeded` if `ctx.len() > MLDSA44_MAX_CONTEXT_LEN`.
 #[inline(never)]
-fn mldsa44_verify(pk: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
+pub fn mldsa44_verify_with_context(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> Result<()> {
+    if ctx.len() > MLDSA44_MAX_CONTEXT_LEN {
+        return Err(Error::LimitExceeded);
+    }
     let pk_arr: &[u8; 1312] = pk.try_into().map_err(|_| Error::InvalidPublicKey)?;
     let sig_arr: &[u8; 2420] = sig.try_into().map_err(|_| Error::InvalidSignature)?;
     let vk = Box::new(MlDsaVk::<MlDsa44>::decode(pk_arr.into()));
     let decoded_sig = MlDsaSig::<MlDsa44>::decode(sig_arr.into()).ok_or(Error::InvalidSignature)?;
-    if vk.verify_with_context(msg, &[], &decoded_sig) {
+    if vk.verify_with_context(msg, ctx, &decoded_sig) {
         Ok(())
     } else {
         Err(Error::InvalidSignature)
@@ -566,7 +586,7 @@ fn mldsa44_verify(pk: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
 
 fn sig_public_key_impl(suite: CipherSuite, seed32: &[u8; 32]) -> Vec<u8> {
     if suite.is_mldsa44() {
-        mldsa44_pk_from_seed(seed32)
+        mldsa44_public_key_from_seed(seed32)
     } else {
         let sk = EdSigningKey::from_bytes(seed32);
         sk.verifying_key().to_bytes().to_vec()
@@ -623,7 +643,7 @@ fn sign_raw_impl(
     rng: &mut impl CryptoRng,
 ) -> Result<Vec<u8>> {
     if suite.is_mldsa44() {
-        mldsa44_sign(seed32, msg, rng)
+        mldsa44_sign_with_context(seed32, msg, &[], rng)
     } else {
         let sk = EdSigningKey::from_bytes(seed32);
         Ok(sk.sign(msg).to_bytes().to_vec())
@@ -632,7 +652,7 @@ fn sign_raw_impl(
 
 fn verify_raw_impl(suite: CipherSuite, pk: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
     if suite.is_mldsa44() {
-        mldsa44_verify(pk, msg, sig)
+        mldsa44_verify_with_context(pk, msg, &[], sig)
     } else {
         let pk_arr: [u8; 32] = pk.try_into().map_err(|_| Error::InvalidPublicKey)?;
         if !ed25519_is_canonical_y(&pk_arr) {
