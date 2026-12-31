@@ -28,12 +28,23 @@ pub const PROP_SELF_REMOVE: u16 = 10;
 pub const MAX_PENDING_TOTAL: usize = 1024;
 pub const MAX_PENDING_PER_SENDER: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReInitProposal {
     pub group_id: Vec<u8>,
     pub version: ProtocolVersion,
     pub cipher_suite: CipherSuite,
     pub extensions: Vec<Extension>,
+}
+
+impl core::fmt::Debug for ReInitProposal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReInitProposal")
+            .field("group_id", &format_args!("<REDACTED: {} bytes>", self.group_id.len()))
+            .field("version", &self.version)
+            .field("cipher_suite", &self.cipher_suite)
+            .field("extensions_len", &self.extensions.len())
+            .finish()
+    }
 }
 
 impl Encode for ReInitProposal {
@@ -56,7 +67,7 @@ impl Decode for ReInitProposal {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Proposal {
     Add(Box<KeyPackage>),
     Update(Box<LeafNode>),
@@ -273,11 +284,56 @@ pub fn make_key_package_ref<P: CryptoProvider>(
 }
 
 /// A queued pending proposal authenticated for the current epoch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PendingProposal {
     pub reference: Vec<u8>,
     pub sender: Sender,
     pub proposal: Proposal,
+}
+
+impl core::fmt::Debug for Proposal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Add(kp) => f.debug_tuple("Add").field(kp).finish(),
+            Self::Update(ln) => f.debug_tuple("Update").field(ln).finish(),
+            Self::Remove(l) => f.debug_tuple("Remove").field(l).finish(),
+            Self::PreSharedKey(psk) => f.debug_tuple("PreSharedKey").field(psk).finish(),
+            Self::ReInit(r) => f.debug_tuple("ReInit").field(r).finish(),
+            Self::ExternalInit(k) => write!(f, "ExternalInit(<REDACTED: {} bytes>)", k.len()),
+            Self::GroupContextExtensions(exts) => f
+                .debug_struct("GroupContextExtensions")
+                .field("extensions_len", &exts.len())
+                .field("extensions", &"<REDACTED>")
+                .finish(),
+            Self::AppDataUpdate { component_id, op } => {
+                let (kind, len) = match op {
+                    AppDataUpdateOp::Update(d) => ("Update", d.len()),
+                    AppDataUpdateOp::Remove => ("Remove", 0),
+                };
+                f.debug_struct("AppDataUpdate")
+                    .field("component_id", component_id)
+                    .field("op", &kind)
+                    .field("data", &format_args!("<REDACTED: {len} bytes>"))
+                    .finish()
+            }
+            Self::AppEphemeral { component_id, data } => f
+                .debug_struct("AppEphemeral")
+                .field("component_id", component_id)
+                .field("data", &format_args!("<REDACTED: {} bytes>", data.len()))
+                .finish(),
+            Self::SelfRemove => f.write_str("SelfRemove"),
+        }
+    }
+}
+
+impl core::fmt::Debug for PendingProposal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PendingProposal")
+            .field("reference", &format_args!("<REDACTED: {} bytes>", self.reference.len()))
+            .field("sender", &self.sender)
+            .field("proposal", &self.proposal)
+            .finish()
+    }
 }
 
 /// Epoch-scoped pending proposal store + epoch-bound local `SelfRemove` & `Update` key retention.
@@ -300,8 +356,9 @@ pub struct ProposalQueue {
 impl core::fmt::Debug for ProposalQueue {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ProposalQueue")
-            .field("pending", &self.pending)
-            .field("own_self_remove", &self.own_self_remove)
+            .field("pending_count", &self.pending.len())
+            .field("pending", &"<REDACTED>")
+            .field("has_own_self_remove", &self.own_self_remove.is_some())
             .field("pending_update_keys_count", &self.pending_update_keys.len())
             .finish()
     }

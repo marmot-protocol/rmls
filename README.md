@@ -1,6 +1,6 @@
 # rmls
 
-**`rmls`** is a clean-room, `#![forbid(unsafe_code)]`, zero-proc-macro, Sans-I/O pure-Rust implementation of
+**`rmls`** is a clean-room, `#![forbid(unsafe_code)]`, Sans-I/O pure-Rust implementation (zero proc-macros on portable/ARM targets) of
 [MLS 1.0 (RFC 9420)](https://www.rfc-editor.org/rfc/rfc9420.html),
 [`draft-ietf-mls-extensions-11`](https://www.ietf.org/archive/id/draft-ietf-mls-extensions-11.html), and
 [`draft-ietf-mls-pq-ciphersuites-08`](https://www.ietf.org/archive/id/draft-ietf-mls-pq-ciphersuites-08.html), backed by [Lean 4 model proofs, bounded TLA+/TLC specs, and 15 Kani MIR harnesses](#formal-verification--testing).
@@ -10,7 +10,7 @@ Designed for predictable mobile and server deployments—targeting 24 MiB iOS No
 ## Design Principles
 
 - **Memory-safe & panic-free:** `#![forbid(unsafe_code)]` across the entire library crate. Zero `.unwrap()` / `.expect()` / unchecked indexing on untrusted wire or snapshot bytes.
-- **Zero proc-macros, zero C crypto dependencies (default):** Hand-written bounded TLS codec (`codec::{Reader, Writer}`) and `Error` enum. Pure RustCrypto + Dalek default backend (43 transitive crates, 0 proc-macros); optional `--features libcrux-pq` backend swaps ML-KEM-768 to `libcrux-ml-kem` behind the same static-dispatch `CryptoProvider` trait.
+- **Zero proc-macros on portable/ARM targets, zero C crypto dependencies (default):** Hand-written bounded TLS codec (`codec::{Reader, Writer}`) and `Error` enum. Pure RustCrypto + Dalek default backend (43 transitive crates, 0 proc-macros on `aarch64-apple-ios`, `aarch64-linux-android`, `aarch64-apple-darwin`, and `aarch64-unknown-linux-gnu`; on `x86_64`, upstream `curve25519-dalek` pulls `curve25519-dalek-derive` for AVX2/IFMA SIMD attributes, matching [CI](.github/workflows/ci.yml)); optional `--features libcrux-pq` backend swaps ML-KEM-768 to `libcrux-ml-kem` behind the same static-dispatch `CryptoProvider` trait.
 - **100% deterministic & Sans-I/O:** No sockets, no async runtime, no ambient clock or RNG (`&mut impl CryptoRng` and `now_secs: Option<u64>` are caller-supplied), and no `StorageProvider` trait.
 - **Atomic validate-first, mutate-last state machine:** Errors never leave `&mut Group` half-mutated. `NonzeroPadding` is rejected *before* signature verification and sender ratchet advance (zero ratchet burn); `Welcome` construction completes *before* local state transitions; `StagedCommit` exposes full pre-merge inspection (`LeafChange`, `committer_signature_key`, extensions, PSKs, skipped proposal refs).
 - **Single canonical Snapshot v2 & NSE wake fast path:** Versioned binary `Snapshot` v2 (`RMLS`) with domain-separated HMAC-SHA256 + external AAD binding, compact `PastEpochState`, single-pass exact-pre-sized `SecretWriter` encoding (zero heap reallocations of secrets), crash-safe `StagedCommit::export` / `import` (`RMSC`), and zero-crypto `peek_wire_header(bytes)` so mobile extensions only load the target group.
@@ -51,7 +51,7 @@ Measured on **Apple M5 Pro** (`rustc 1.100.1`, release profile) against `OpenMLS
 | Metric | `rmls` (default) | `OpenMLS` (`0.10-rc1` + `libcrux`) | Delta |
 | --- | ---: | ---: | ---: |
 | Transitive normal crates | **43** | 123 | **2.9× fewer** |
-| Proc-macro crates | **0** | 8 | **Zero** |
+| Proc-macro crates (`aarch64` / ARM targets) | **0** | 8 | **Zero** (`x86_64` adds `curve25519-dalek-derive`) |
 | Cold release build (minimal `0x0020` bin) | **3.4 s** | 23.6 s | **6.9× faster** |
 | Stripped release binary (`0x0020`) | **686 KiB** | 2,375 KiB | **3.5× smaller** |
 | 1,000-member `0x0020` Snapshot v2 size | **7.02 MiB** | — | — |
@@ -140,7 +140,7 @@ fn example(
 - **Snapshot trust boundary:** `Group::restore` / `restore_with_aad` rely on `storage_mac_key` as the integrity boundary and skip `O(N)` peer leaf signature verification for fast mobile wakes; use `restore_verified` / `restore_verified_with_aad` (and `StagedCommit::import_verified`) when importing an untrusted or migrated snapshot.
 - **Authentication Service & lifecycle contracts:** Hosts MUST delete single-use `KeyPackageSecrets` upon join, verify `(committer_credential, committer_signature_key)` and `LeafChange` diffs before calling `merge_staged_commit`, hold speculative `join_by_external_commit` groups separate until DS confirmation, supply fresh unique `group_id`s and random `psk_nonce`s, and use `join_reinit_from_welcome` / `join_branch_from_welcome_with_epoch` for resumption joins.
 - **Historical catch-up (`now_secs = None`):** Pass `Some(now_secs)` for live messages and `None` when replaying historical messages whose KeyPackage/LeafNode lifetimes have since expired (use `Group::expired_peer_leaves(now_secs)` to audit idle expired leaves).
-- **Monotonic revision across rejoins:** When an evicted member is re-added via Welcome, call `Group::join_from_welcome_with_revision(..., prior_revision + 1, ...)` (and `ExternalCommitOptions::initial_revision` for external resyncs) so host rollback floors never regress.
+- **Monotonic revision & evicted terminal snapshots:** Merging a self-removing Commit transitions `Group` to terminal `is_evicted()` and wipes all epoch/ratchet/signing secrets while retaining the last-known prior-epoch public `RatchetTree` (so `members()`, `member_count()`, and `export_ratchet_tree()` reflect that prior roster). Hosts may discard the evicted snapshot after recording `(group_id, revision)` to reclaim storage, and when an evicted member is re-added via Welcome, pass `Group::join_from_welcome_with_revision(..., prior_revision + 1, ...)` (or `ExternalCommitOptions::initial_revision` for external resyncs) so host rollback floors never regress.
 - **Crash-safe Commit publish:** Call `StagedCommit::export(key, aad)` (which domain-separates its inner `next_group` MAC under `RMSC-NEXT-GROUP-V2`) before publishing a Commit over the network, and `StagedCommit::import(bytes, key, aad, padding)` on restart before calling `merge_staged_commit`.
 
 ## Running Verification Locally

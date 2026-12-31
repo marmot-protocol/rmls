@@ -2163,3 +2163,278 @@ fn audit_issue_triage_rustcrypto() {
 fn audit_issue_triage_libcrux_pq() {
     run_issue_triage_regressions::<LibcruxPqProvider>();
 }
+
+fn run_debug_redaction_and_eviction_regressions<P: CryptoProvider>() {
+    let suite = CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44;
+    let mut rng = DetRng(0x3839_4100_0001);
+    let no_psks = |_: &PreSharedKeyId| None;
+
+    // 1. #38: Both {:?} and {:#?} must redact raw payloads, AAD, group_id, epoch, credentials,
+    //    nested leaf/member/LeafChange/ProposalQueue/PrivateMessage, and codec Reader/Writer buffers.
+    {
+        // Distinct byte marker values (unlikely to match length fields)
+        let gid_marker: Vec<u8> = vec![191, 193, 197, 199];
+        let aad_marker: Vec<u8> = vec![211, 223, 227, 229];
+        let pt_marker: Vec<u8> = vec![233, 239, 241, 251];
+        let cred_marker: Vec<u8> = vec![173, 179, 181, 191];
+        let cert_marker: Vec<u8> = vec![157, 163, 167, 173];
+        let priv_cred_marker: Vec<u8> = vec![149, 151, 157, 163];
+        let epoch_marker: u64 = 9_876_543;
+        let markers = [
+            "191, 193, 197, 199",
+            "211, 223, 227, 229",
+            "233, 239, 241, 251",
+            "173, 179, 181, 191",
+            "157, 163, 167, 173",
+            "149, 151, 157, 163",
+            "9876543",
+        ];
+        let assert_redacted = |label: &str, compact: String, pretty: String| {
+            for (mode, s) in [("compact", compact), ("pretty", pretty)] {
+                let normalized: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                for m in &markers {
+                    assert!(
+                        !normalized.contains(m),
+                        "{label} ({mode}) leaked marker `{m}` in Debug output: {s}"
+                    );
+                }
+                assert!(
+                    s.contains("REDACTED"),
+                    "{label} ({mode}) missing REDACTED marker in Debug output: {s}"
+                );
+            }
+        };
+
+        // Framing: FramedContentBody, FramedContent, PublicMessage, PrivateMessage, WireHeader
+        let fc = rmls::framing::FramedContent {
+            group_id: gid_marker.clone(),
+            epoch: epoch_marker,
+            sender: rmls::types::Sender::Member(0),
+            authenticated_data: aad_marker.clone(),
+            body: rmls::framing::FramedContentBody::Application(pt_marker.clone()),
+        };
+        assert_redacted("FramedContentBody", format!("{:?}", fc.body), format!("{:#?}", fc.body));
+        assert_redacted("FramedContent", format!("{fc:?}"), format!("{fc:#?}"));
+
+        let pm = rmls::framing::PrivateMessage {
+            group_id: gid_marker.clone(),
+            epoch: epoch_marker,
+            content_type: rmls::types::ContentType::Application,
+            authenticated_data: aad_marker.clone(),
+            encrypted_sender_data: pt_marker.clone(),
+            ciphertext: cred_marker.clone(),
+        };
+        assert_redacted("PrivateMessage", format!("{pm:?}"), format!("{pm:#?}"));
+
+        let wh = rmls::types::WireHeader {
+            version: ProtocolVersion::Mls10,
+            wire_format: rmls::types::WireFormat::PrivateMessage,
+            group_id: Some(gid_marker.clone()),
+            epoch: Some(epoch_marker),
+            content_type: Some(rmls::types::ContentType::Application),
+            sender: None,
+            cipher_suite: None,
+        };
+        assert_redacted("WireHeader", format!("{wh:?}"), format!("{wh:#?}"));
+
+        // Credentials: Basic, X509, PrivateUse
+        let c_basic = Credential::Basic(cred_marker.clone());
+        let c_x509 = Credential::X509(vec![cert_marker.clone()]);
+        let c_priv = Credential::PrivateUse {
+            credential_type: 0xf001,
+            data: priv_cred_marker.clone(),
+        };
+        assert_redacted("Credential::Basic", format!("{c_basic:?}"), format!("{c_basic:#?}"));
+        assert_redacted("Credential::X509", format!("{c_x509:?}"), format!("{c_x509:#?}"));
+        assert_redacted("Credential::PrivateUse", format!("{c_priv:?}"), format!("{c_priv:#?}"));
+
+        // Codec Reader & Writer
+        let reader = rmls::codec::Reader::new(&pt_marker);
+        let mut writer = Writer::new();
+        writer.write_bytes(&aad_marker);
+        assert_redacted("Reader", format!("{reader:?}"), format!("{reader:#?}"));
+        assert_redacted("Writer", format!("{writer:?}"), format!("{writer:#?}"));
+
+        // Nested member, LeafChange, PendingProposal, ProposalQueue, SecretBytes/SecretArray controls
+        let mut sa = [0u8; 32];
+        let mut sb = [0u8; 32];
+        rng.fill_bytes(&mut sa);
+        rng.fill_bytes(&mut sb);
+        let mut alice = Group::<P>::create(
+            suite,
+            gid_marker.clone(),
+            Credential::Basic(cred_marker.clone()),
+            &sa,
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            GroupConfig::default(),
+            &mut rng,
+        )
+        .unwrap();
+        let member0 = alice.member(0).unwrap();
+        assert_redacted("LeafNode/member", format!("{member0:?}"), format!("{member0:#?}"));
+
+        let (kp_b, _) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(cert_marker.clone()),
+            &sb,
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        let st = alice
+            .create_commit(
+                vec![Proposal::Add(Box::new(kp_b.clone()))],
+                false,
+                vec![],
+                false,
+                Some(2000),
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        assert_redacted(
+            "LeafChange",
+            format!("{:?}", st.leaf_changes),
+            format!("{:#?}", st.leaf_changes),
+        );
+        alice.merge_staged_commit(st).unwrap();
+
+        let _ = alice
+            .send_proposal(
+                Proposal::AppEphemeral {
+                    component_id: 0x8001,
+                    data: pt_marker.clone(),
+                },
+                vec![],
+                false,
+                &mut rng,
+            )
+            .unwrap();
+        assert_redacted(
+            "PendingProposal",
+            format!("{:?}", alice.pending_proposals()),
+            format!("{:#?}", alice.pending_proposals()),
+        );
+        let mut q = rmls::proposals::ProposalQueue::new();
+        q.add(rmls::proposals::PendingProposal {
+            reference: gid_marker.clone(),
+            sender: rmls::types::Sender::Member(0),
+            proposal: Proposal::AppEphemeral {
+                component_id: 0x8001,
+                data: pt_marker.clone(),
+            },
+        })
+        .unwrap();
+        assert_redacted("ProposalQueue", format!("{q:?}"), format!("{q:#?}"));
+
+        let sb_ctrl = SecretBytes::from_slice(&pt_marker);
+        let sa_ctrl = rmls::types::SecretArray::new([233u8; 32]);
+        assert_redacted("SecretBytes", format!("{sb_ctrl:?}"), format!("{sb_ctrl:#?}"));
+        assert_redacted("SecretArray", format!("{sa_ctrl:?}"), format!("{sa_ctrl:#?}"));
+    }
+
+    // 2. #39: Evicted terminal state preserves prior-epoch public tree across restore &
+    //    restore_verified, while supporting rejoin with a higher revision floor.
+    {
+        let (mut alice, mut bob, _, sb) = make_pair::<P>(suite, &mut rng, vec![], vec![]);
+        let pre_evict_count = bob.member_count();
+        let pre_evict_tree = bob.export_ratchet_tree().unwrap();
+        let st_rm = alice
+            .create_commit(
+                vec![Proposal::Remove(1)],
+                false,
+                vec![],
+                false,
+                Some(2000),
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        let rm_wire = st_rm.commit_message.clone().unwrap();
+        alice.merge_staged_commit(st_rm).unwrap();
+
+        let ProcessedMessage::StagedCommit(b_ev) = bob
+            .process_message(&rm_wire, Some(2000), &no_psks)
+            .unwrap()
+        else {
+            panic!("expected eviction commit");
+        };
+        assert!(b_ev.self_removed());
+        bob.merge_staged_commit(*b_ev).unwrap();
+        assert!(bob.is_evicted());
+        assert_eq!(bob.member_count(), pre_evict_count);
+        assert_eq!(bob.export_ratchet_tree().unwrap(), pre_evict_tree);
+
+        let mac = [0x99u8; 32];
+        let snap = bob.snapshot(&mac).unwrap();
+        let bob_r =
+            Group::<P>::restore(&snap, &mac, Some(bob.group_id()), bob.revision(), 0).unwrap();
+        let bob_rv =
+            Group::<P>::restore_verified(&snap, &mac, Some(bob.group_id()), bob.revision(), 0)
+                .unwrap();
+        assert!(bob_r.is_evicted() && bob_rv.is_evicted());
+        assert_eq!(bob_r.export_ratchet_tree().unwrap(), pre_evict_tree);
+        assert_eq!(bob_rv.export_ratchet_tree().unwrap(), pre_evict_tree);
+
+        // Rejoin via Welcome preserving strictly higher monotonic revision floor
+        let prior_rev = bob_rv.revision();
+        let (kp_b2, sec_b2) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"bob-rejoin".to_vec()),
+            &sb,
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        let st_readd = alice
+            .create_commit(
+                vec![Proposal::Add(Box::new(kp_b2.clone()))],
+                false,
+                vec![],
+                false,
+                Some(2000),
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        let welcome = st_readd.welcome.clone().unwrap();
+        alice.merge_staged_commit(st_readd).unwrap();
+        let bob_rejoined = Group::<P>::join_from_welcome_with_revision(
+            &welcome,
+            &kp_b2,
+            &sec_b2,
+            None,
+            Some(2000),
+            prior_rev + 1,
+            GroupConfig::default(),
+            &no_psks,
+        )
+        .unwrap();
+        assert!(!bob_rejoined.is_evicted());
+        assert!(bob_rejoined.revision() > prior_rev);
+        assert_eq!(
+            bob_rejoined.epoch_authenticator().unwrap(),
+            alice.epoch_authenticator().unwrap()
+        );
+    }
+}
+
+#[test]
+fn audit_debug_redaction_and_eviction_rustcrypto() {
+    run_debug_redaction_and_eviction_regressions::<RustCryptoProvider>();
+}
+
+#[cfg(feature = "libcrux-pq")]
+#[test]
+fn audit_debug_redaction_and_eviction_libcrux_pq() {
+    run_debug_redaction_and_eviction_regressions::<LibcruxPqProvider>();
+}

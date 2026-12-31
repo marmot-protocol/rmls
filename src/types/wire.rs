@@ -26,7 +26,7 @@ impl LeafNodeSource {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LeafNode {
     pub encryption_key: Vec<u8>,
     pub signature_key: Vec<u8>,
@@ -164,7 +164,7 @@ impl Decode for Node {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyPackage {
     pub version: ProtocolVersion,
     pub cipher_suite: CipherSuite,
@@ -210,7 +210,7 @@ impl Decode for KeyPackage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GroupContext {
     pub version: ProtocolVersion,
     pub cipher_suite: CipherSuite,
@@ -247,7 +247,7 @@ impl Decode for GroupContext {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GroupInfo {
     pub group_context: GroupContext,
     pub extensions: Vec<Extension>,
@@ -397,7 +397,7 @@ impl ResumptionPskUsage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Psk {
     External(Vec<u8>),
     Resumption {
@@ -407,7 +407,7 @@ pub enum Psk {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PreSharedKeyId {
     pub psk: Psk,
     pub psk_nonce: Vec<u8>,
@@ -526,7 +526,7 @@ impl Decode for EncryptedGroupSecrets {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Welcome {
     pub cipher_suite: CipherSuite,
     pub secrets: Vec<EncryptedGroupSecrets>,
@@ -590,7 +590,7 @@ impl Decode for RequiredCapabilities {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExternalSender {
     pub signature_key: Vec<u8>,
     pub credential: Credential,
@@ -609,5 +609,150 @@ impl Decode for ExternalSender {
             signature_key: r.read_opaque()?,
             credential: Credential::decode(r)?,
         })
+    }
+}
+
+// --- Redacted Debug implementations (#38) ---
+
+struct RedactedBytes(usize);
+impl core::fmt::Debug for RedactedBytes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "<REDACTED: {} bytes>", self.0)
+    }
+}
+
+impl core::fmt::Debug for super::WireHeader {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WireHeader")
+            .field("version", &self.version)
+            .field("wire_format", &self.wire_format)
+            .field("group_id", &self.group_id.as_ref().map(|g| RedactedBytes(g.len())))
+            .field("epoch", &self.epoch.map(|_| "<REDACTED>"))
+            .field("content_type", &self.content_type)
+            .field("sender", &self.sender)
+            .field("cipher_suite", &self.cipher_suite)
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Basic(b) => f.debug_tuple("Basic").field(&RedactedBytes(b.len())).finish(),
+            Self::X509(certs) => f
+                .debug_struct("X509")
+                .field("certs_len", &certs.len())
+                .field("certs", &"<REDACTED>")
+                .finish(),
+            Self::PrivateUse { credential_type, data } => f
+                .debug_struct("PrivateUse")
+                .field("credential_type", credential_type)
+                .field("data", &RedactedBytes(data.len()))
+                .finish(),
+        }
+    }
+}
+
+impl core::fmt::Debug for Extension {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Extension")
+            .field("extension_type", &self.extension_type)
+            .field("extension_data", &RedactedBytes(self.extension_data.len()))
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for LeafNode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LeafNode")
+            .field("encryption_key", &RedactedBytes(self.encryption_key.len()))
+            .field("signature_key", &RedactedBytes(self.signature_key.len()))
+            .field("credential", &self.credential)
+            .field("capabilities", &self.capabilities)
+            .field("leaf_node_source_tag", &self.leaf_node_source.tag())
+            .field("extensions_len", &self.extensions.len())
+            .field("signature", &RedactedBytes(self.signature.len()))
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for KeyPackage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KeyPackage")
+            .field("version", &self.version)
+            .field("cipher_suite", &self.cipher_suite)
+            .field("init_key", &RedactedBytes(self.init_key.len()))
+            .field("leaf_node", &self.leaf_node)
+            .field("extensions_len", &self.extensions.len())
+            .field("signature", &RedactedBytes(self.signature.len()))
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for GroupContext {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GroupContext")
+            .field("version", &self.version)
+            .field("cipher_suite", &self.cipher_suite)
+            .field("group_id", &RedactedBytes(self.group_id.len()))
+            .field("epoch", &"<REDACTED>")
+            .field("tree_hash", &RedactedBytes(self.tree_hash.len()))
+            .field("confirmed_transcript_hash", &RedactedBytes(self.confirmed_transcript_hash.len()))
+            .field("extensions_len", &self.extensions.len())
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for GroupInfo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GroupInfo")
+            .field("group_context", &self.group_context)
+            .field("extensions_len", &self.extensions.len())
+            .field("confirmation_tag", &RedactedBytes(self.confirmation_tag.len()))
+            .field("signer", &self.signer)
+            .field("signature", &RedactedBytes(self.signature.len()))
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for Psk {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::External(id) => f.debug_tuple("External").field(&RedactedBytes(id.len())).finish(),
+            Self::Resumption { usage, psk_group_id, .. } => f
+                .debug_struct("Resumption")
+                .field("usage", usage)
+                .field("psk_group_id", &RedactedBytes(psk_group_id.len()))
+                .field("psk_epoch", &"<REDACTED>")
+                .finish(),
+        }
+    }
+}
+
+impl core::fmt::Debug for PreSharedKeyId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PreSharedKeyId")
+            .field("psk", &self.psk)
+            .field("psk_nonce", &RedactedBytes(self.psk_nonce.len()))
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for Welcome {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Welcome")
+            .field("cipher_suite", &self.cipher_suite)
+            .field("secrets_len", &self.secrets.len())
+            .field("encrypted_group_info", &RedactedBytes(self.encrypted_group_info.len()))
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for ExternalSender {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExternalSender")
+            .field("signature_key", &RedactedBytes(self.signature_key.len()))
+            .field("credential", &self.credential)
+            .finish()
     }
 }

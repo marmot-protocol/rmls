@@ -502,13 +502,14 @@ impl<P: CryptoProvider> Group<P> {
     pub fn suspended_reinit(&self) -> Option<&ReInitProposal> { self.suspended_reinit.as_ref() }
     pub fn group_context(&self) -> &GroupContext { &self.group_context }
     pub fn tree(&self) -> &RatchetTree { &self.tree }
-    /// Iterate over all non-blank `(leaf_index, &LeafNode)` members in the current epoch.
+    /// Iterate over non-blank `(leaf_index, &LeafNode)` entries (for terminal `is_evicted()` groups,
+    /// reflects the last-known prior-epoch public tree rather than current live membership).
     pub fn members(&self) -> impl Iterator<Item = (u32, &LeafNode)> {
         (0..self.tree.n_leaves()).filter_map(|l| self.tree.leaf(l).map(|node| (l, node)))
     }
     /// Look up a specific member's `LeafNode` by leaf index.
     pub fn member(&self, leaf_idx: u32) -> Option<&LeafNode> { self.tree.leaf(leaf_idx) }
-    /// Number of active non-blank members in the current epoch.
+    /// Non-blank member count (last-known prior-epoch count when `is_evicted()` is true).
     pub fn member_count(&self) -> usize { self.members().count() }
     /// Return leaf indices of active members whose `KeyPackage` leaf lifetime is expired at `now_secs`
     /// (lets hosts inspect/prune idle expired leaves without blocking catch-up Welcome joins, F-29).
@@ -520,7 +521,8 @@ impl<P: CryptoProvider> Group<P> {
             })
             .collect()
     }
-    /// Encode the current `RatchetTree` in RFC 9420 §12.4.3.3 wire format (for out-of-band distribution).
+    /// Encode the `RatchetTree` in RFC 9420 §12.4.3.3 wire format (last-known prior-epoch public
+    /// tree when `is_evicted()` is true; out-of-band distribution only while active).
     pub fn export_ratchet_tree(&self) -> Result<Vec<u8>> { self.tree.encode_wire() }
     pub fn tree_hash(&self) -> &[u8] { &self.group_context.tree_hash }
     pub fn epoch_authenticator(&self) -> Result<&[u8]> {

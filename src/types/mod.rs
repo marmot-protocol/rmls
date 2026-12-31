@@ -582,7 +582,7 @@ impl Decode for Sender {
 }
 
 /// Lightweight routing header extracted by `peek_wire_header` without loading group state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WireHeader {
     pub version: ProtocolVersion,
     pub wire_format: WireFormat,
@@ -594,7 +594,7 @@ pub struct WireHeader {
 }
 
 /// RFC 9420 §5.3 + §17.5 private-use credentials (`0xf000..=0xffff`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Credential {
     Basic(Vec<u8>),
     X509(Vec<Vec<u8>>),
@@ -670,7 +670,7 @@ impl Decode for Credential {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Extension {
     pub extension_type: u16,
     pub extension_data: Vec<u8>,

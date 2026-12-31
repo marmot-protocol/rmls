@@ -19,11 +19,25 @@ use crate::types::{
     SecretBytes, Sender, Welcome, WireFormat, WireHeader,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FramedContentBody {
     Application(Vec<u8>),
     Proposal(Box<Proposal>),
     Commit(Box<Commit>),
+}
+
+impl core::fmt::Debug for FramedContentBody {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Application(d) => write!(f, "Application(<REDACTED: {} bytes>)", d.len()),
+            Self::Proposal(p) => f.debug_tuple("Proposal").field(p).finish(),
+            Self::Commit(c) => f
+                .debug_struct("Commit")
+                .field("proposals_len", &c.proposals.len())
+                .field("has_path", &c.path.is_some())
+                .finish(),
+        }
+    }
 }
 
 impl FramedContentBody {
@@ -52,13 +66,28 @@ impl FramedContentBody {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FramedContent {
     pub group_id: Vec<u8>,
     pub epoch: u64,
     pub sender: Sender,
     pub authenticated_data: Vec<u8>,
     pub body: FramedContentBody,
+}
+
+impl core::fmt::Debug for FramedContent {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FramedContent")
+            .field("group_id", &format_args!("<REDACTED: {} bytes>", self.group_id.len()))
+            .field("epoch", &"<REDACTED>")
+            .field("sender", &self.sender)
+            .field(
+                "authenticated_data",
+                &format_args!("<REDACTED: {} bytes>", self.authenticated_data.len()),
+            )
+            .field("body", &self.body)
+            .finish()
+    }
 }
 
 impl FramedContent {
@@ -250,11 +279,22 @@ impl Decode for AuthenticatedContent {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PublicMessage {
     pub content: FramedContent,
     pub auth: FramedContentAuthData,
     pub membership_tag: Option<Vec<u8>>,
+}
+
+impl core::fmt::Debug for PublicMessage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PublicMessage")
+            .field("content", &self.content)
+            .field("signature_len", &self.auth.signature.len())
+            .field("has_confirmation_tag", &self.auth.confirmation_tag.is_some())
+            .field("has_membership_tag", &self.membership_tag.is_some())
+            .finish()
+    }
 }
 
 impl Encode for PublicMessage {
@@ -286,7 +326,7 @@ impl Decode for PublicMessage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PrivateMessage {
     pub group_id: Vec<u8>,
     pub epoch: u64,
@@ -294,6 +334,25 @@ pub struct PrivateMessage {
     pub authenticated_data: Vec<u8>,
     pub encrypted_sender_data: Vec<u8>,
     pub ciphertext: Vec<u8>,
+}
+
+impl core::fmt::Debug for PrivateMessage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PrivateMessage")
+            .field("group_id", &format_args!("<REDACTED: {} bytes>", self.group_id.len()))
+            .field("epoch", &"<REDACTED>")
+            .field("content_type", &self.content_type)
+            .field(
+                "authenticated_data",
+                &format_args!("<REDACTED: {} bytes>", self.authenticated_data.len()),
+            )
+            .field(
+                "encrypted_sender_data",
+                &format_args!("<REDACTED: {} bytes>", self.encrypted_sender_data.len()),
+            )
+            .field("ciphertext", &format_args!("<REDACTED: {} bytes>", self.ciphertext.len()))
+            .finish()
+    }
 }
 
 impl Encode for PrivateMessage {

@@ -51,10 +51,20 @@ pub trait Decode: Sized {
 }
 
 /// Strict, bounds-checked TLS wire reader.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
+}
+
+impl core::fmt::Debug for Reader<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Reader")
+            .field("pos", &self.pos)
+            .field("remaining", &self.remaining())
+            .field("buf", &"<REDACTED>")
+            .finish()
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -254,11 +264,21 @@ impl<'a> Reader<'a> {
 }
 
 /// TLS wire writer with RFC 9420 §2.1 varints.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct Writer {
     buf: Vec<u8>,
     counting: bool,
     counted_len: usize,
+}
+
+impl core::fmt::Debug for Writer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Writer")
+            .field("len", &self.len())
+            .field("counting", &self.counting)
+            .field("buf", &"<REDACTED>")
+            .finish()
+    }
 }
 
 impl Writer {
