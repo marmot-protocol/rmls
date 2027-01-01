@@ -368,18 +368,43 @@ impl LiveFixture {
     }
 }
 
-fn verify_outcome(outcome: &NegOutcome, expected_rmls_errs: &[&str], policy: ParityPolicy) {
+/// Optional peer-side error substring assertions proving reference implementations
+/// rejected for the intended semantic category (not an unrelated confirmation-tag or path error).
+#[derive(Debug, Clone, Copy, Default)]
+struct PeerErrCheck {
+    openmls_contains: Option<&'static str>,
+    mlsrs_contains: Option<&'static str>,
+}
+
+const ANY_PEER_ERR: PeerErrCheck = PeerErrCheck {
+    openmls_contains: None,
+    mlsrs_contains: None,
+};
+
+fn peer_err(openmls: &'static str, mlsrs: &'static str) -> PeerErrCheck {
+    PeerErrCheck {
+        openmls_contains: Some(openmls),
+        mlsrs_contains: Some(mlsrs),
+    }
+}
+
+fn verify_outcome(
+    outcome: &NegOutcome,
+    expected_rmls_err: &str,
+    peer_check: PeerErrCheck,
+    policy: ParityPolicy,
+) {
     let mut rmls_rc: Option<&Result<(), String>> = None;
     let mut rmls_lc: Option<&Result<(), String>> = None;
-    let mut openmls_ok: Option<bool> = None;
-    let mut mlsrs_ok: Option<bool> = None;
+    let mut openmls_res: Option<&Result<(), String>> = None;
+    let mut mlsrs_res: Option<&Result<(), String>> = None;
 
     for (kind, res) in &outcome.results {
         match kind {
             ImplKind::RmlsRustCrypto => rmls_rc = Some(res),
             ImplKind::RmlsLibcruxPq => rmls_lc = Some(res),
-            ImplKind::OpenMls => openmls_ok = Some(res.is_ok()),
-            ImplKind::MlsRs => mlsrs_ok = Some(res.is_ok()),
+            ImplKind::OpenMls => openmls_res = Some(res),
+            ImplKind::MlsRs => mlsrs_res = Some(res),
             ImplKind::Zmls => {}
         }
     }
@@ -394,7 +419,7 @@ fn verify_outcome(outcome: &NegOutcome, expected_rmls_errs: &[&str], policy: Par
         outcome.name, outcome.suite
     );
 
-    // Invariant 2: rmls MUST reject with one of the exact expected RFC error variants!
+    // Invariant 2: rmls MUST reject with the exact expected RFC error variant!
     let Err(err_str) = rc else {
         panic!(
             "RMLS ACCEPTED NEGATIVE CASE '{}' (suite {:#06x})! results={:?}",
@@ -402,8 +427,8 @@ fn verify_outcome(outcome: &NegOutcome, expected_rmls_errs: &[&str], policy: Par
         );
     };
     assert!(
-        expected_rmls_errs.iter().any(|p| err_str.starts_with(p)),
-        "WRONG RMLS ERROR in '{}' (suite {:#06x}): got '{err_str}', expected one of {expected_rmls_errs:?}",
+        err_str.starts_with(expected_rmls_err),
+        "WRONG RMLS ERROR in '{}' (suite {:#06x}): got '{err_str}', expected prefix '{expected_rmls_err}'",
         outcome.name,
         outcome.suite
     );
@@ -420,24 +445,44 @@ fn verify_outcome(outcome: &NegOutcome, expected_rmls_errs: &[&str], policy: Par
                     outcome.results
                 );
             }
+            if let (Some(want), Some(Err(got))) = (peer_check.openmls_contains, openmls_res) {
+                assert!(
+                    got.contains(want),
+                    "WRONG OpenMLS ERROR in '{}' (suite {:#06x}): got '{got}', expected to contain '{want}'",
+                    outcome.name,
+                    outcome.suite
+                );
+            }
+            if let (Some(want), Some(Err(got))) = (peer_check.mlsrs_contains, mlsrs_res) {
+                assert!(
+                    got.contains(want),
+                    "WRONG mls-rs ERROR in '{}' (suite {:#06x}): got '{got}', expected to contain '{want}'",
+                    outcome.name,
+                    outcome.suite
+                );
+            }
         }
         ParityPolicy::RmlsStricter {
             openmls_accepts,
             mlsrs_accepts,
             reason,
         } => {
-            if let Some(ok) = openmls_ok {
+            if let Some(res) = openmls_res {
                 assert_eq!(
-                    ok, openmls_accepts,
-                    "STALE OR UNEXPECTED OpenMLS OUTCOME in '{}' (suite {:#06x}, reason: {reason}): got ok={ok}, expected {openmls_accepts}; results={:?}",
-                    outcome.name, outcome.suite, outcome.results
+                    res.is_ok(),
+                    openmls_accepts,
+                    "STALE OR UNEXPECTED OpenMLS OUTCOME in '{}' (suite {:#06x}, reason: {reason}): got {res:?}, expected ok={openmls_accepts}",
+                    outcome.name,
+                    outcome.suite
                 );
             }
-            if let Some(ok) = mlsrs_ok {
+            if let Some(res) = mlsrs_res {
                 assert_eq!(
-                    ok, mlsrs_accepts,
-                    "STALE OR UNEXPECTED mls-rs OUTCOME in '{}' (suite {:#06x}, reason: {reason}): got ok={ok}, expected {mlsrs_accepts}; results={:?}",
-                    outcome.name, outcome.suite, outcome.results
+                    res.is_ok(),
+                    mlsrs_accepts,
+                    "STALE OR UNEXPECTED mls-rs OUTCOME in '{}' (suite {:#06x}, reason: {reason}): got {res:?}, expected ok={mlsrs_accepts}",
+                    outcome.name,
+                    outcome.suite
                 );
             }
         }
@@ -824,7 +869,8 @@ fn test_welcome_mutation(
     suite: u16,
     name: &'static str,
     seed_salt: u64,
-    expected_rmls_errs: &[&str],
+    expected_rmls_err: &str,
+    peer_check: PeerErrCheck,
     policy: ParityPolicy,
     mutate_welcome_wire: impl FnOnce(&WelcomeFixture) -> Vec<u8>,
 ) {
@@ -840,7 +886,8 @@ fn test_welcome_mutation(
             suite,
             results,
         },
-        expected_rmls_errs,
+        expected_rmls_err,
+        peer_check,
         policy,
     );
 }
@@ -1023,7 +1070,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire.push(0x00);
         verify_outcome(
             &fix.eval_on_targets("wire_trailing_garbage_commit", TargetOp::ProcessMessage, &wire),
-            &["TrailingData"],
+            "TrailingData",
+            peer_err("TrailingData", "UnexpectedTrailingData"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1036,7 +1084,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire.push(0xFF);
         verify_outcome(
             &fix.eval_on_targets("wire_trailing_garbage_app", TargetOp::ProcessMessage, &wire),
-            &["TrailingData"],
+            "TrailingData",
+            peer_err("TrailingData", "UnexpectedTrailingData"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1049,7 +1098,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire.push(0x42);
         verify_outcome(
             &fix.eval_on_targets("wire_trailing_garbage_kp", TargetOp::CommitAdd, &wire),
-            &["TrailingData"],
+            "TrailingData",
+            peer_err("TrailingData", "UnexpectedTrailingData"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1062,7 +1112,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire.push(0x55);
         verify_outcome(
             &fix.eval_on_targets("wire_trailing_garbage_group_info", TargetOp::ExternalJoin, &wire),
-            &["TrailingData", "UnsupportedCipherSuite"],
+            "UnsupportedCipherSuite(4)",
+            peer_err("TrailingData", "UnexpectedTrailingData"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1073,7 +1124,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         suite,
         "wire_trailing_garbage_welcome",
         next_salt(),
-        &["TrailingData", "UnsupportedCipherSuite", "UnexpectedEof"],
+        "TrailingData",
+        peer_err("TrailingData", "UnexpectedTrailingData"),
         ParityPolicy::AllReject,
         |wf| {
             let mut w = wf.valid_welcome.clone();
@@ -1089,7 +1141,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = make_non_minimal_varint_at(&fix.valid_commit_wire, 4);
         verify_outcome(
             &fix.eval_on_targets("wire_non_minimal_varint_commit", TargetOp::ProcessMessage, &wire),
-            &["NonMinimalVarint"],
+            "NonMinimalVarint",
+            peer_err("InvalidVectorLength", "VarIntMinimumLengthEncoding"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1111,7 +1164,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         };
         verify_outcome(
             &fix.eval_on_targets("wire_non_minimal_varint_kp", TargetOp::CommitAdd, &wire),
-            &["NonMinimalVarint"],
+            "NonMinimalVarint",
+            peer_err("InvalidVectorLength", "VarIntMinimumLengthEncoding"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1124,7 +1178,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire.truncate(wire.len().saturating_sub(4));
         verify_outcome(
             &fix.eval_on_targets("wire_truncated_commit", TargetOp::ProcessMessage, &wire),
-            &["UnexpectedEof"],
+            "UnexpectedEof",
+            peer_err("EndOfStream", "UnexpectedEOF"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1137,7 +1192,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire[1] = 0x02;
         verify_outcome(
             &fix.eval_on_targets("wire_wrong_protocol_version", TargetOp::ProcessMessage, &wire),
-            &["UnsupportedProtocolVersion"],
+            "UnsupportedProtocolVersion(2)",
+            peer_err("protocol version is not 1.0", "ProtocolVersionMismatch"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1150,7 +1206,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire[3] = 0x02;
         verify_outcome(
             &fix.eval_on_targets("wire_wrong_wire_format_priv_tag", TargetOp::ProcessMessage, &wire),
-            &["UnsupportedContentType", "UnexpectedEof", "TrailingData", "NonMinimalVarint", "InvalidVarintPrefix", "LimitExceeded"],
+            "TrailingData",
+            peer_err("TrailingData", "UnexpectedTrailingData"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1163,7 +1220,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire[3] = 0x99;
         verify_outcome(
             &fix.eval_on_targets("wire_wrong_wire_format_unknown", TargetOp::ProcessMessage, &wire),
-            &["UnsupportedWireFormat"],
+            "UnsupportedWireFormat(153)",
+            peer_err("UnknownValue(153)", "UnsupportedEnumDiscriminant"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1190,7 +1248,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("msg_wrong_epoch_future", TargetOp::ProcessMessage, &wire),
-            &["InvalidEpoch"],
+            "InvalidEpoch",
+            peer_err("WrongEpoch", "InvalidEpoch"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1202,7 +1261,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.stale_commit_wire.clone();
         verify_outcome(
             &fix.eval_on_targets("msg_wrong_epoch_stale", TargetOp::ProcessMessage, &wire),
-            &["InvalidEpoch"],
+            "InvalidEpoch",
+            peer_err("WrongEpoch", "InvalidEpoch"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1225,7 +1285,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("msg_wrong_group_id", TargetOp::ProcessMessage, &wire),
-            &["GroupIdMismatch"],
+            "GroupIdMismatch",
+            peer_err("WrongGroupId", "GroupIdMismatch"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1251,7 +1312,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("msg_invalid_signature_commit", TargetOp::ProcessMessage, &wire),
-            &["InvalidSignature"],
+            "InvalidSignature",
+            peer_err("InvalidSignature", "InvalidSignature"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1276,7 +1338,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("msg_invalid_membership_tag", TargetOp::ProcessMessage, &wire),
-            &["InvalidMac"],
+            "InvalidMac",
+            peer_err("InvalidMembershipTag", "InvalidMembershipTag"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1302,7 +1365,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("msg_tampered_confirmation_tag", TargetOp::ProcessMessage, &wire),
-            &["InvalidMac"],
+            "InvalidMac",
+            peer_err("ConfirmationTagMismatch", "InvalidConfirmationTag"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1322,7 +1386,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_raw(content, None, &mut rng);
         verify_outcome(
             &fix.eval_on_targets("msg_public_application_forbidden", TargetOp::ProcessMessage, &wire),
-            &["InvalidProposal"],
+            "InvalidProposal",
+            peer_err("UnencryptedApplicationMessage", "UnencryptedApplicationMessage"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1335,7 +1400,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = seal_private_message_with_padding(&fix, &auth, &[0x00, 0x00, 0x01, 0x00], 19);
         verify_outcome(
             &fix.eval_on_targets("priv_nonzero_padding_app", TargetOp::ProcessMessage, &wire),
-            &["NonzeroPadding"],
+            "NonzeroPadding",
+            peer_err("MalformedContent", "SerializationError"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1361,7 +1427,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("priv_tampered_ciphertext", TargetOp::ProcessMessage, &wire),
-            &["DecryptionFailed"],
+            "DecryptionFailed",
+            peer_err("AeadError", "AeadError"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1386,7 +1453,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("priv_tampered_sender_data", TargetOp::ProcessMessage, &wire),
-            &["DecryptionFailed"],
+            "DecryptionFailed",
+            peer_err("AeadError", "AeadError"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1401,7 +1469,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         }
         verify_outcome(
             &fix.eval_on_targets("priv_app_replay", TargetOp::ProcessMessage, &wire),
-            &["GenerationAlreadyConsumed"],
+            "GenerationAlreadyConsumed",
+            peer_err("SecretReuseError", "KeyMissing"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1409,20 +1478,59 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
 
     // =========================================================================
     // C. RFC 9420 §12 Commit & Proposal Semantic Mutations (11 cases)
-    //    (Validly signed, validly membership-MACed, AND carrying a real
-    //    UpdatePath where required so semantic checks fire — never MissingUpdatePath!)
+    //    (Validly signed, validly membership-MACed, with matched UpdatePaths AND
+    //    peer-side error category assertions proving ALL stacks hit the semantic check!)
     // =========================================================================
 
-    // 23. Duplicate Remove proposals for the same leaf in one Commit
+    // 23. Duplicate Remove proposals for the same leaf in one Commit (1 pending ref + 1 inline,
+    //     using an UpdatePath from a genuine Remove(1) Commit so path length matches!)
     {
-        let fix = LiveFixture::build(suite, next_salt());
+        let mut fix = LiveFixture::build(suite, next_salt());
         let mut rng = NegRng(23);
+        // Generate an UpdatePath whose filtered direct path matches removing leaf 1
+        let mut rem_clone = fix.committer.group.as_ref().unwrap().clone();
+        let st_rem = rem_clone
+            .create_commit(
+                vec![Proposal::Remove(1)],
+                false,
+                vec![],
+                false,
+                None,
+                &|_| None,
+                &mut rng,
+            )
+            .unwrap();
+        let MlsMessage {
+            body: MlsMessageBody::PublicMessage(rem_pm),
+            ..
+        } = MlsMessage::from_bytes(st_rem.commit_message.as_ref().unwrap()).unwrap()
+        else {
+            panic!("pm");
+        };
+        let FramedContentBody::Commit(rem_c) = rem_pm.content.body else {
+            panic!("commit");
+        };
+        let rem_path = rem_c.path.expect("Remove commit carries UpdatePath");
+
+        // Send a genuine pending Remove(1) proposal so the two Remove(1)s have distinct refs
+        // (preventing ProposalQueue deduplication by hash!)
+        let (rem_prop_wire, rem_prop_ref) = fix
+            .committer
+            .group
+            .as_mut()
+            .unwrap()
+            .send_proposal(Proposal::Remove(1), vec![], false, &mut rng)
+            .unwrap();
+        for t in &mut fix.targets {
+            t.process_proposal(&rem_prop_wire);
+        }
+
         let commit = Commit {
             proposals: vec![
-                ProposalOrRef::Proposal(Box::new(Proposal::Remove(1))),
+                ProposalOrRef::Reference(rem_prop_ref),
                 ProposalOrRef::Proposal(Box::new(Proposal::Remove(1))),
             ],
-            path: Some(fix.baseline_update_path()),
+            path: Some(rem_path),
         };
         let content = FramedContent {
             group_id: fix.snap.group_context.group_id.clone(),
@@ -1434,27 +1542,85 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_duplicate_remove_proposals", TargetOp::ProcessMessage, &wire),
-            &["ConflictingProposals"],
+            "ConflictingProposals",
+            peer_err("DuplicateMemberRemoval", "RemovingNonExistingMember"),
             ParityPolicy::AllReject,
         );
         count += 1;
     }
 
-    // 24. Duplicate Add proposals for the same KeyPackage in one Commit
+    // 24. Duplicate Add proposals sharing the same signature_key (distinct init_keys so
+    //     OpenMLS cannot deduplicate by ProposalRef hash!)
     {
         let fix = LiveFixture::build(suite, next_salt());
         let mut rng = NegRng(24);
-        let MlsMessage {
-            body: MlsMessageBody::KeyPackage(kp),
-            ..
-        } = MlsMessage::from_bytes(&fix.valid_kp_wire).unwrap()
-        else {
-            panic!("kp");
+        let mut sig_seed = [0u8; 32];
+        rng.fill_bytes(&mut sig_seed);
+        let make_kp = |rng: &mut NegRng| -> Box<KeyPackage> {
+            let mut init_ikm = [0u8; 32];
+            let mut leaf_ikm = [0u8; 32];
+            rng.fill_bytes(&mut init_ikm);
+            rng.fill_bytes(&mut leaf_ikm);
+            let (_, init_pk) = hpke::derive_key_pair::<RustCryptoProvider>(cs, &init_ikm).unwrap();
+            let (_, leaf_pk) = hpke::derive_key_pair::<RustCryptoProvider>(cs, &leaf_ikm).unwrap();
+            let sig_pk = RustCryptoProvider::sig_public_key(cs, &sig_seed);
+            let now = now_secs();
+            let mut leaf = LeafNode {
+                encryption_key: leaf_pk,
+                signature_key: sig_pk,
+                credential: Credential::Basic(b"dup-add-member".to_vec()),
+                capabilities: Capabilities {
+                    versions: vec![ProtocolVersion::Mls10 as u16],
+                    cipher_suites: vec![0x0001, 0x0003, 0x0010, 0x0020],
+                    extensions: vec![
+                        Extension::APP_DATA_DICTIONARY,
+                        Extension::LAST_RESORT_LEGACY,
+                        0xff01,
+                    ],
+                    proposals: vec![8, 9, 10],
+                    credentials: vec![Credential::BASIC_TYPE],
+                },
+                leaf_node_source: LeafNodeSource::KeyPackage(Lifetime {
+                    not_before: now.saturating_sub(3600),
+                    not_after: now + 604_800,
+                }),
+                extensions: vec![],
+                signature: vec![],
+            };
+            let ltbs = leaf.encode_tbs(None, None).unwrap();
+            leaf.signature = sign_with_label::<RustCryptoProvider>(
+                cs,
+                &sig_seed,
+                b"LeafNodeTBS",
+                &ltbs,
+                rng,
+            )
+            .unwrap();
+            let mut kp = KeyPackage {
+                version: ProtocolVersion::Mls10,
+                cipher_suite: cs,
+                init_key: init_pk,
+                leaf_node: leaf,
+                extensions: vec![],
+                signature: vec![],
+            };
+            let ktbs = kp.encode_tbs().unwrap();
+            kp.signature = sign_with_label::<RustCryptoProvider>(
+                cs,
+                &sig_seed,
+                b"KeyPackageTBS",
+                &ktbs,
+                rng,
+            )
+            .unwrap();
+            Box::new(kp)
         };
+        let kp1 = make_kp(&mut rng);
+        let kp2 = make_kp(&mut rng);
         let commit = Commit {
             proposals: vec![
-                ProposalOrRef::Proposal(Box::new(Proposal::Add(kp.clone()))),
-                ProposalOrRef::Proposal(Box::new(Proposal::Add(kp))),
+                ProposalOrRef::Proposal(Box::new(Proposal::Add(kp1))),
+                ProposalOrRef::Proposal(Box::new(Proposal::Add(kp2))),
             ],
             path: None,
         };
@@ -1468,7 +1634,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_duplicate_add_proposals", TargetOp::ProcessMessage, &wire),
-            &["DuplicateKeyInTree", "ConflictingProposals"],
+            "DuplicateKeyInTree",
+            peer_err("DuplicateSignatureKey", "DuplicateLeafData"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1497,7 +1664,6 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         fix.snap =
             decode_snapshot::<RustCryptoProvider>(snap_bytes.as_slice(), &mac_key, None, 0).unwrap();
 
-        // Build a fresh baseline commit at the new epoch so UpdatePath matches the new tree!
         let mut cloned = fix.committer.group.as_ref().unwrap().clone();
         let st_base = cloned
             .create_commit(vec![], false, vec![], false, None, &|_| None, &mut rng)
@@ -1531,7 +1697,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_remove_and_update_conflict", TargetOp::ProcessMessage, &wire),
-            &["ConflictingProposals"],
+            "ConflictingProposals",
+            peer_err("DuplicateMemberRemoval", "UpdatingNonExistingMember"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1555,7 +1722,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_self_remove_conflict", TargetOp::ProcessMessage, &wire),
-            &["ConflictingProposals"],
+            "ConflictingProposals",
+            peer_err("AttemptedSelfRemoval", "CommitterSelfRemoval"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1578,7 +1746,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_invalid_sender_leaf_oob", TargetOp::ProcessMessage, &wire),
-            &["InvalidSender"],
+            "InvalidSender",
+            peer_err("UnknownMember", "InvalidNodeIndex"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1602,7 +1771,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_remove_missing_update_path", TargetOp::ProcessMessage, &wire),
-            &["MissingUpdatePath"],
+            "MissingUpdatePath",
+            peer_err("RequiredPathNotFound", "CommitMissingPath"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1648,7 +1818,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
                 TargetOp::ProcessMessage,
                 &wire,
             ),
-            &["InvalidParentHash"],
+            "InvalidParentHash",
+            peer_err("ParentHashMismatch", "ParentHashMismatch"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1674,7 +1845,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_member_with_external_init", TargetOp::ProcessMessage, &wire),
-            &["ExternalCommitError"],
+            "ExternalCommitError",
+            peer_err("ExternalInitProposalInRegularCommit", "InvalidProposalTypeForSender"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1707,7 +1879,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_reinit_with_other_proposal", TargetOp::ProcessMessage, &wire),
-            &["ConflictingProposals"],
+            "ConflictingProposals",
+            peer_err("ReInitProposalNotAlone", "OtherProposalWithReInit"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1727,7 +1900,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, None, &mut rng);
         verify_outcome(
             &fix.eval_on_targets("proposal_remove_oob_leaf", TargetOp::ProcessMessage, &wire),
-            &["InvalidProposal"],
+            "InvalidProposal",
+            ANY_PEER_ERR,
             ParityPolicy::RmlsStricter {
                 openmls_accepts: true,
                 mlsrs_accepts: true,
@@ -1774,7 +1948,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
                 TargetOp::ProcessMessage,
                 &wire,
             ),
-            &["InvalidLeafNode"],
+            "InvalidLeafNode",
+            ANY_PEER_ERR,
             ParityPolicy::RmlsStricter {
                 openmls_accepts: false,
                 mlsrs_accepts: true,
@@ -1835,7 +2010,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
                 TargetOp::ProcessMessage,
                 &wire,
             ),
-            &["ExternalCommitError"],
+            "ExternalCommitError",
+            peer_err("NoExternalInitProposals", "ExternalCommitMustHaveExactlyOneExternalInit"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1884,7 +2060,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("ext_commit_missing_update_path", TargetOp::ProcessMessage, &wire),
-            &["ExternalCommitError", "MissingUpdatePath"],
+            "MissingUpdatePath",
+            peer_err("NoPath", "CommitMissingPath"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1919,7 +2096,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("group_info_bad_tree_hash", TargetOp::ExternalJoin, &wire),
-            &["InvalidTreeHash"],
+            "InvalidTreeHash",
+            peer_err("TreeHashMismatch", "TreeHashMismatch"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1951,7 +2129,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         );
         verify_outcome(
             &fix.eval_on_targets("group_info_bad_parent_hash", TargetOp::ExternalJoin, &wire),
-            &["InvalidParentHash"],
+            "InvalidParentHash",
+            peer_err("InvalidParentHash", "ParentHashMismatch"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1981,7 +2160,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
                 TargetOp::ExternalJoin,
                 &wire,
             ),
-            &["InvalidUnmergedLeaves"],
+            "InvalidUnmergedLeaves",
+            peer_err("UnmergedLeafNotADescendant", "ParentHashMismatch"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2017,7 +2197,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("group_info_missing_external_pub", TargetOp::ExternalJoin, &wire),
-            &["ExternalCommitError"],
+            "ExternalCommitError",
+            peer_err("MissingExternalPub", "MissingExternalPubExtension"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2039,7 +2220,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = other.create_key_package();
         verify_outcome(
             &fix.eval_on_targets("kp_mismatched_cipher_suite", TargetOp::CommitAdd, &wire),
-            &["CipherSuiteMismatch"],
+            "CipherSuiteMismatch",
+            peer_err("InvalidAddProposalCiphersuiteOrVersion", "CipherSuiteMismatch"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2053,7 +2235,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_bad_capabilities_missing_suite", TargetOp::CommitAdd, &wire),
-            &["InvalidLeafNode"],
+            "InvalidLeafNode",
+            ANY_PEER_ERR,
             ParityPolicy::RmlsStricter {
                 openmls_accepts: false,
                 mlsrs_accepts: true,
@@ -2074,7 +2257,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_expired_lifetime", TargetOp::CommitAdd, &wire),
-            &["ExpiredLifetime"],
+            "ExpiredLifetime",
+            peer_err("Expired", "InvalidLifetime"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2092,7 +2276,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_inverted_lifetime", TargetOp::CommitAdd, &wire),
-            &["ExpiredLifetime"],
+            "ExpiredLifetime",
+            peer_err("NotValidYet", "InvalidLifetime"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2106,7 +2291,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_init_key_equals_enc_key", TargetOp::CommitAdd, &wire),
-            &["InvalidKeyPackage"],
+            "InvalidKeyPackage",
+            peer_err("InitKeyEqualsEncryptionKey", "InitLeafKeyEquality"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2120,7 +2306,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_wrong_leaf_source", TargetOp::CommitAdd, &wire),
-            &["InvalidKeyPackage"],
+            "InvalidKeyPackage",
+            peer_err("InvalidLeafNodeSourceType", "InvalidLeafNodeSource"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2145,7 +2332,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("kp_invalid_signature", TargetOp::CommitAdd, &wire),
-            &["InvalidSignature"],
+            "InvalidSignature",
+            peer_err("InvalidSignature", "InvalidSignature"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2156,7 +2344,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         suite,
         "welcome_mismatched_cipher_suite",
         next_salt(),
-        &["CipherSuiteMismatch"],
+        "CipherSuiteMismatch",
+        peer_err("CiphersuiteMismatch", "CipherSuiteMismatch"),
         ParityPolicy::AllReject,
         |wf| {
             let MlsMessage {
@@ -2182,7 +2371,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         suite,
         "welcome_corrupted_encrypted_group_secrets",
         next_salt(),
-        &["DecryptionFailed"],
+        "DecryptionFailed",
+        peer_err("DecryptionFailed", "AeadError"),
         ParityPolicy::AllReject,
         |wf| {
             let MlsMessage {
@@ -2211,7 +2401,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         suite,
         "welcome_corrupted_encrypted_group_info",
         next_salt(),
-        &["DecryptionFailed"],
+        "DecryptionFailed",
+        peer_err("DecryptionFailed", "AeadError"),
         ParityPolicy::AllReject,
         |wf| {
             let MlsMessage {
@@ -2238,7 +2429,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         suite,
         "welcome_bad_tree_hash",
         next_salt(),
-        &["InvalidTreeHash"],
+        "InvalidTreeHash",
+        peer_err("TreeHashMismatch", "TreeHashMismatch"),
         ParityPolicy::AllReject,
         |wf| {
             build_reencrypted_welcome(wf, |gi| {
@@ -2254,7 +2446,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         suite,
         "welcome_bad_parent_hash",
         next_salt(),
-        &["InvalidParentHash"],
+        "InvalidParentHash",
+        peer_err("InvalidParentHash", "ParentHashMismatch"),
         ParityPolicy::AllReject,
         |wf| {
             build_reencrypted_welcome(wf, |gi| {
@@ -2315,7 +2508,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_remove_oob_leaf", TargetOp::ProcessMessage, &wire),
-            &["NodeOutOfBounds"],
+            "NodeOutOfBounds",
+            peer_err("UnknownMemberRemoval", "InvalidNodeIndex"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2389,7 +2583,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("kp_duplicate_sig_key_in_tree", TargetOp::CommitAdd, &kp_wire),
-            &["DuplicateKeyInTree"],
+            "DuplicateKeyInTree",
+            peer_err("DuplicateSignatureKey", "DuplicateLeafData"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2404,7 +2599,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_duplicate_enc_key_in_tree", TargetOp::CommitAdd, &kp_wire),
-            &["DuplicateKeyInTree"],
+            "DuplicateKeyInTree",
+            peer_err("DuplicateEncryptionKey", "DuplicateLeafData"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2433,7 +2629,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_gce_unsupported_extension", TargetOp::ProcessMessage, &wire),
-            &["UnsupportedExtension"],
+            "UnsupportedExtension(65518)",
+            peer_err("ExtensionNotInRequiredCapabilities", "UnsupportedGroupExtension"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2457,7 +2654,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_unknown_proposal_ref", TargetOp::ProcessMessage, &wire),
-            &["InvalidProposal"],
+            "InvalidProposal",
+            peer_err("MissingProposal", "ProposalNotFound"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2480,7 +2678,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_duplicate_extension_type", TargetOp::CommitAdd, &wire),
-            &["DuplicateExtension"],
+            "DuplicateExtension",
+            peer_err("duplicate extensions", "SerializationError"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2497,7 +2696,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_wrong_site_extension_in_leaf", TargetOp::CommitAdd, &wire),
-            &["UnsupportedExtension", "InvalidExtension"],
+            "InvalidExtension",
+            peer_err("RatchetTree that is not allowed in leaf nodes", "ExtensionNotInCapabilities"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2515,13 +2715,15 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_future_lifetime", TargetOp::CommitAdd, &wire),
-            &["ExpiredLifetime"],
+            "ExpiredLifetime",
+            peer_err("NotValidYet", "InvalidLifetime"),
             ParityPolicy::AllReject,
         );
         count += 1;
     }
 
-    // 60. ExternalCommit with duplicate ExternalInit proposals (RFC 9420 §12.4.3.2!)
+    // 60. ExternalCommit with duplicate ExternalInit proposals (distinct KEM outputs so
+    //     OpenMLS cannot deduplicate by ProposalRef hash!)
     {
         let fix = LiveFixture::build(suite, next_salt());
         let mut rng = NegRng(60);
@@ -2540,8 +2742,13 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
             panic!("pm");
         };
         if let FramedContentBody::Commit(ref mut c) = pm.content.body {
-            let first = c.proposals[0].clone();
-            c.proposals.push(first);
+            let mut second = c.proposals[0].clone();
+            if let ProposalOrRef::Proposal(ref mut prop) = second
+                && let Proposal::ExternalInit(ref mut kem) = **prop
+            {
+                kem[0] ^= 0xFF;
+            }
+            c.proposals.push(second);
         }
         let auth = sign_framed_content::<RustCryptoProvider>(
             cs,
@@ -2569,7 +2776,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
                 TargetOp::ProcessMessage,
                 &wire,
             ),
-            &["ExternalCommitError"],
+            "ExternalCommitError",
+            peer_err("MultipleExternalInitProposals", "ExternalCommitMustHaveExactlyOneExternalInit"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2594,7 +2802,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("group_info_invalid_signature", TargetOp::ExternalJoin, &wire),
-            &["InvalidSignature"],
+            "InvalidSignature",
+            peer_err("InvalidGroupInfoSignature", "InvalidSignature"),
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2605,7 +2814,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         suite,
         "welcome_bad_confirmation_tag",
         next_salt(),
-        &["InvalidMac"],
+        "InvalidMac",
+        peer_err("ConfirmationTagMismatch", "InvalidConfirmationTag"),
         ParityPolicy::AllReject,
         |wf| {
             let mut rng = NegRng(0xBAD_7A6);
@@ -2678,7 +2888,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = seal_private_message_with_padding(&fix, &auth_com, &[0x00, 0x01], 63);
         verify_outcome(
             &fix.eval_on_targets("priv_nonzero_padding_commit", TargetOp::ProcessMessage, &wire),
-            &["NonzeroPadding"],
+            "NonzeroPadding",
+            peer_err("MalformedContent", "SerializationError"),
             ParityPolicy::AllReject,
         );
         count += 1;

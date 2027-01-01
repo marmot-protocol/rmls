@@ -409,6 +409,19 @@ impl<P: CryptoProvider> ServiceInner<P> {
             .commit_message
             .clone()
             .ok_or_else(|| Status::internal("missing commit_message"))?;
+        if req.force_path
+            && staged.reinit.is_none()
+            && let Ok(MlsMessage {
+                body: MlsMessageBody::PublicMessage(pm),
+                ..
+            }) = MlsMessage::from_bytes(&commit_wire)
+            && let FramedContentBody::Commit(c) = pm.content.body
+            && c.path.is_none()
+        {
+            return Err(Status::internal(
+                "force_path=true commit failed to include an UpdatePath",
+            ));
+        }
         let welcome_wire = staged.welcome.clone().unwrap_or_default();
         let ratchet_tree = if req.external_tree {
             staged
@@ -460,88 +473,6 @@ impl<P: CryptoProvider> ServiceInner<P> {
         let next_id = self.alloc_id();
         self.states.insert(next_id, next_entry);
         Ok((next_id, epoch_auth))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn create_resumption_subgroup(
-        predecessor: &Group<P>,
-        usage: ResumptionPskUsage,
-        new_group_id: Vec<u8>,
-        new_suite: CipherSuite,
-        new_extensions: Vec<Extension>,
-        identity: &[u8],
-        sig_seed: &[u8; 32],
-        kps: Vec<KeyPackage>,
-        force_path: bool,
-        external_tree: bool,
-        rng: &mut OsXorShiftRng,
-    ) -> Result<(Group<P>, Vec<u8>, Vec<u8>), Status> {
-        let mut new_group = Group::<P>::create(
-            new_suite,
-            new_group_id,
-            Credential::Basic(identity.to_vec()),
-            sig_seed,
-            default_caps(),
-            default_lifetime(),
-            vec![],
-            new_extensions,
-            default_config(),
-            rng,
-        )
-        .map_err(|e| map_err("resumption Group::create", e))?;
-
-        let mut psk_nonce = vec![0u8; new_suite.hash_len()];
-        rng.fill_bytes(&mut psk_nonce);
-        let psk_id = PreSharedKeyId {
-            psk: Psk::Resumption {
-                usage,
-                psk_group_id: predecessor.group_id().to_vec(),
-                psk_epoch: predecessor.epoch(),
-            },
-            psk_nonce,
-        };
-        let rpsk = predecessor
-            .resumption_psk()
-            .map_err(|e| map_err("predecessor resumption_psk", e))?;
-        let mut proposals: Vec<Proposal> = kps
-            .into_iter()
-            .map(|kp| Proposal::Add(Box::new(kp)))
-            .collect();
-        proposals.push(Proposal::PreSharedKey(psk_id.clone()));
-
-        let opts = CommitOptions {
-            app_processor: None,
-            omit_welcome_ratchet_tree: external_tree,
-            force_path,
-        };
-        let mut staged = new_group
-            .create_commit_with_options(
-                proposals,
-                false,
-                vec![],
-                false,
-                None,
-                opts,
-                &|id| if id == &psk_id { Some(rpsk.clone()) } else { None },
-                rng,
-            )
-            .map_err(|e| map_err("resumption create_commit", e))?;
-        let welcome = staged
-            .welcome
-            .take()
-            .ok_or_else(|| Status::internal("missing resumption welcome"))?;
-        let ratchet_tree = if external_tree {
-            staged
-                .export_ratchet_tree()
-                .map_err(|e| map_err("export_ratchet_tree", e))?
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        new_group
-            .merge_staged_commit(staged)
-            .map_err(|e| map_err("resumption merge_staged_commit", e))?;
-        Ok((new_group, welcome, ratchet_tree))
     }
 
     fn make_reinit_entry(
@@ -1340,23 +1271,40 @@ impl<P: CryptoProvider + Send + Sync + 'static> MlsClient for RmlsGrpcService<P>
             .suspended_reinit()
             .ok_or_else(|| Status::failed_precondition("not suspended"))?
             .clone();
-        let (new_group, welcome, ratchet_tree) = ServiceInner::<P>::create_resumption_subgroup(
+        let (new_group, welcome) = Group::<P>::create_resumption_group_with_options(
             &ri.predecessor,
             ResumptionPskUsage::Reinit,
             reinit.group_id,
             reinit.cipher_suite,
             reinit.extensions,
-            &ri.identity,
+            Credential::Basic(ri.identity.clone()),
             &ri.sig_seed,
+            default_caps(),
+            default_lifetime(),
+            vec![],
             kps,
-            req.force_path,
-            req.external_tree,
+            None,
+            default_config(),
+            CommitOptions {
+                app_processor: None,
+                omit_welcome_ratchet_tree: req.external_tree,
+                force_path: req.force_path,
+            },
+            None,
             &mut inner.rng,
-        )?;
+        )
+        .map_err(|e| map_err("create_resumption_group_with_options(Reinit)", e))?;
         let epoch_authenticator = new_group
             .epoch_authenticator()
             .map_err(|e| map_err("epoch_authenticator", e))?
             .to_vec();
+        let ratchet_tree = if req.external_tree {
+            new_group
+                .export_ratchet_tree()
+                .map_err(|e| map_err("export_ratchet_tree", e))?
+        } else {
+            Vec::new()
+        };
         let mut entry = StateEntry {
             group: new_group,
             encrypt_handshake: ri.encrypt_handshake,
@@ -1443,23 +1391,40 @@ impl<P: CryptoProvider + Send + Sync + 'static> MlsClient for RmlsGrpcService<P>
         let suite = base.group.suite();
         let encrypt_handshake = base.encrypt_handshake;
         let identity = base.identity.clone();
-        let (new_group, welcome, ratchet_tree) = ServiceInner::<P>::create_resumption_subgroup(
+        let (new_group, welcome) = Group::<P>::create_resumption_group_with_options(
             &base.group,
             ResumptionPskUsage::Branch,
             req.group_id,
             suite,
             exts,
-            &identity,
+            Credential::Basic(identity.clone()),
             &sig_seed,
+            default_caps(),
+            default_lifetime(),
+            vec![],
             kps,
-            req.force_path,
-            req.external_tree,
+            None,
+            default_config(),
+            CommitOptions {
+                app_processor: None,
+                omit_welcome_ratchet_tree: req.external_tree,
+                force_path: req.force_path,
+            },
+            None,
             &mut rng,
-        )?;
+        )
+        .map_err(|e| map_err("create_resumption_group_with_options(Branch)", e))?;
         let epoch_authenticator = new_group
             .epoch_authenticator()
             .map_err(|e| map_err("epoch_authenticator", e))?
             .to_vec();
+        let ratchet_tree = if req.external_tree {
+            new_group
+                .export_ratchet_tree()
+                .map_err(|e| map_err("export_ratchet_tree", e))?
+        } else {
+            Vec::new()
+        };
         let mut entry = StateEntry {
             group: new_group,
             encrypt_handshake,

@@ -95,13 +95,17 @@ for backend in ${BACKENDS}; do
                 -suite "${suite}" \
                 -config "${cfg_path}" 2>&1)" || {
                 echo "FAIL backend=${backend} suite=${suite_hex} config=${label}"
-                grep -B 2 -A 8 '"error":' <<<"${OUT}" | head -n 40 || echo "${OUT}" | tail -n 60
+                if grep -q '"error":' <<<"${OUT}"; then
+                    grep -B 2 -A 8 '"error":' <<<"${OUT}" | head -n 40 || true
+                else
+                    echo "${OUT}" | tail -n 60
+                fi
                 FAIL_COUNT=$((FAIL_COUNT + 1))
                 continue
             }
             if grep -q '"error":' <<<"${OUT}"; then
                 echo "FAIL backend=${backend} suite=${suite_hex} config=${label}"
-                grep -B 2 -A 8 '"error":' <<<"${OUT}" | head -n 40
+                grep -B 2 -A 8 '"error":' <<<"${OUT}" | head -n 40 || true
                 FAIL_COUNT=$((FAIL_COUNT + 1))
             else
                 echo "PASS backend=${backend} suite=${suite_hex} config=${label} (public + private, all actor combinations)"
@@ -125,7 +129,7 @@ for backend in ${BACKENDS}; do
             }
             if grep -q '"error":' <<<"${OUT}"; then
                 echo "FAIL backend=${backend} suite=${suite_hex} config=deep_random.json"
-                grep -B 2 -A 8 '"error":' <<<"${OUT}" | head -n 40
+                grep -B 2 -A 8 '"error":' <<<"${OUT}" | head -n 40 || true
                 FAIL_COUNT=$((FAIL_COUNT + 1))
             else
                 echo "PASS backend=${backend} suite=${suite_hex} config=deep_random.json (random client assignment)"

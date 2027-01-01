@@ -42,8 +42,8 @@ pub struct CommitOptions<'a> {
     pub omit_welcome_ratchet_tree: bool,
     /// When `true`, include an `UpdatePath` even when the committed proposals do not strictly
     /// require one (e.g., Add-only commits for PCS / Welcome `path_secret` delivery,
-    /// RFC 9420 §12.4.1). Ignored when the commit carries a `ReInit` proposal (which forbids
-    /// an `UpdatePath`). Defaults to `false`.
+    /// RFC 9420 §12.4.1). `rmls` omits `UpdatePath` on `ReInit` commits (where it is optional
+    /// per RFC 9420 §12.4), so `force_path` has no effect on `ReInit` commits. Defaults to `false`.
     pub force_path: bool,
 }
 
