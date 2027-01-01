@@ -11,10 +11,10 @@ default-run = "rmls-interop"
 rmls = { path = "..", features = ["libcrux-pq"] }
 rand_core = "0.10"
 tls_codec = { version = "0.5", features = ["mls"] }
-openmls = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
-openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
-openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
-openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
+openmls = { git = "https://github.com/openmls/openmls.git", rev = "00fe01bd92eb660fd87658c0ac91e8293f5d5f0d", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
+openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "00fe01bd92eb660fd87658c0ac91e8293f5d5f0d", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
+openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev = "00fe01bd92eb660fd87658c0ac91e8293f5d5f0d", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls.git", rev = "00fe01bd92eb660fd87658c0ac91e8293f5d5f0d", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
 mls-rs = { version = "=0.58.2", default-features = false, features = ["std", "rfc_compliant", "tree_index", "external_client", "last_resort_key_package_ext"] }
 mls-rs-crypto-rustcrypto = { version = "=0.24.0", features = ["x509"] }
 mls-rs-codec = "=0.7.1"
