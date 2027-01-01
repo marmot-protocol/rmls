@@ -46,3 +46,20 @@ name = "fuzz_differential_peers"
 path = "fuzz_targets/fuzz_differential_peers.rs"
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_stateful_protocol_fast"
+path = "fuzz_targets/fuzz_stateful_protocol_fast.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_structured_wire"
+path = "fuzz_targets/fuzz_structured_wire.rs"
+doc = false
+bench = false
+
+[[example]]
+name = "harvest_corpus"
+path = "examples/harvest_corpus.rs"
+doc = false

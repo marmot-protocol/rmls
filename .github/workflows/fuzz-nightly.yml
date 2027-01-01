@@ -25,10 +25,13 @@ jobs:
           - { backend: rustcrypto, target: fuzz_snapshot_roundtrip }
           - { backend: rustcrypto, target: fuzz_stateful_group }
           - { backend: rustcrypto, target: fuzz_differential_peers }
+          - { backend: rustcrypto, target: fuzz_stateful_protocol_fast }
+          - { backend: rustcrypto, target: fuzz_structured_wire }
           - { backend: libcrux-pq, target: fuzz_wire_roundtrip }
           - { backend: libcrux-pq, target: fuzz_snapshot_roundtrip }
           - { backend: libcrux-pq, target: fuzz_stateful_group }
           - { backend: libcrux-pq, target: fuzz_differential_peers }
+          - { backend: libcrux-pq, target: fuzz_structured_wire }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
