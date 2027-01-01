@@ -3,6 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+echo "=== Running rmls-fuzz library contract tests (RustCryptoProvider + LibcruxPqProvider) ==="
+cargo test --manifest-path fuzz/Cargo.toml --lib
+cargo test --manifest-path fuzz/Cargo.toml --lib --features libcrux-pq
+
 echo "=== Replaying fuzz seed corpus + coverage assertions (RustCryptoProvider) ==="
 cargo test --release --test fuzz_coverage_replay
 

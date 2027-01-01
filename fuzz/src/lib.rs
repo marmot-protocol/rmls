@@ -1,7 +1,7 @@
 //! Shared fuzzing utilities for `rmls`:
-//! - `FastMockCryptoProvider` (fuzz-only fast deterministic `CryptoProvider` for 1,000+ exec/s stateful fuzzing)
+//! - `FastMockCryptoProvider` (fuzz-only fast deterministic `CryptoProvider` for high-throughput stateful fuzzing)
 //! - Generic stateful protocol driver shared by `fuzz_stateful_group` (real crypto) and
-//!   `fuzz_stateful_protocol_fast` (mock crypto) with 100%-compatible seed encoding
+//!   `fuzz_stateful_protocol_fast` (mock crypto) with a shared byte-stream format
 //! - Structure-aware semantic wire mutator (`structured_wire`)
 
 pub mod mock_crypto;

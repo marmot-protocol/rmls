@@ -1,10 +1,13 @@
 //! Generic stateful MLS protocol fuzz driver shared between:
 //! - `fuzz_stateful_group` (real `RustCryptoProvider` / `LibcruxPqProvider`)
-//! - `fuzz_stateful_protocol_fast` (`FastMockCryptoProvider`, 100x+ faster, deeper trees/epochs)
+//! - `fuzz_stateful_protocol_fast` (`FastMockCryptoProvider`: ~10x faster per worker under ASan
+//!   on PQ suite `0x0020`, ~109 exec/s per worker / 653 exec/s across 6 workers with `-s none -a`,
+//!   and ~183 exec/s per worker / 1,099 exec/s across 6 workers with `-s none -O`)
 //!
-//! Both targets consume the EXACT same byte-stream format (`data[0..4]` seed/suite header +
-//! `op % 13` opcode stream), preserving backward compatibility with all existing regression
-//! seeds while enabling direct cross-replay of fast-discovered seeds into real-crypto runs.
+//! Both targets share the same byte-stream format (`data[0..4]` seed/suite header + `op % 13`
+//! opcode stream) so seeds cross-replay cleanly. Note that `REAL_CRYPTO` keeps `max_ops = 24`
+//! and `enable_extended_submodes = false` to preserve existing regression-seed schedules, while
+//! `FAST_MOCK` enables up to 64 active leaves, 32 ops, and high-bit extended submodes.
 
 use rand_core::Rng;
 use rmls::crypto::CryptoProvider;
@@ -55,8 +58,8 @@ impl StatefulLimits {
         max_members: 64,
         max_live_replicas: 4,
         max_ops: 32,
-        max_branch_members: 8,
-        max_reinit_members: 6,
+        max_branch_members: 4,
+        max_reinit_members: 4,
         enable_extended_submodes: true,
     };
 }

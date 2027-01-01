@@ -17,9 +17,9 @@
 use std::sync::OnceLock;
 
 use rand_core::Rng;
-use rmls::codec::{Decode, Encode, Writer};
+use rmls::codec::{Decode, Encode, Reader, Writer};
 use rmls::commit::KeyPackageSecrets;
-use rmls::crypto::{CryptoProvider, sign_with_label};
+use rmls::crypto::{CryptoProvider, derive_secret, sign_with_label};
 use rmls::extensions::{
     AppDataUpdateOp, COMP_APP_COMPONENTS, ComponentData, ExtensionSite, decode_dictionary,
     encode_component_list, encode_dictionary,
@@ -29,15 +29,17 @@ use rmls::framing::{
     SenderData, protect_public_message, sign_framed_content,
 };
 use rmls::group::{Group, GroupConfig, ProcessedMessage, StagedCommit};
-use rmls::key_schedule::ActiveEpochSecrets;
-use rmls::proposals::{Proposal, ProposalOrRef, ReInitProposal};
+use rmls::hpke;
+use rmls::key_schedule::{ActiveEpochSecrets, EpochSecrets, compute_psk_secret};
+use rmls::proposals::{Proposal, ProposalOrRef, ReInitProposal, make_key_package_ref};
 use rmls::secret_tree::{SecretTree, apply_reuse_guard};
-use rmls::snapshot::decode_snapshot;
+use rmls::snapshot::{MAX_SNAPSHOT_BYTES, decode_snapshot};
 use rmls::tree::RatchetTree;
 use rmls::types::{
-    Capabilities, CipherSuite, Credential, Extension, ExternalSender, GroupInfo, KeyPackage,
-    LeafNode, LeafNodeSource, Lifetime, Node, PreSharedKeyId, ProtocolVersion, Psk,
-    RequiredCapabilities, ResumptionPskUsage, SecretBytes, Sender, UpdatePath, Welcome, WireFormat,
+    Capabilities, CipherSuite, Credential, EncryptedGroupSecrets, Extension, ExternalSender,
+    GroupInfo, GroupSecrets, KeyPackage, LeafNode, LeafNodeSource, Lifetime, Node, PreSharedKeyId,
+    ProtocolVersion, Psk, RequiredCapabilities, ResumptionPskUsage, SecretBytes, Sender,
+    UpdatePath, Welcome, WireFormat,
 };
 
 use crate::FuzzRng;
@@ -139,6 +141,10 @@ struct MockFixture {
     priv_commit_content: FramedContent,
     priv_commit_conf_tag: Option<Vec<u8>>,
     welcome: Welcome,
+    welcome_gs: GroupSecrets,
+    welcome_gi_inline: GroupInfo,
+    welcome_gi_treeless: GroupInfo,
+    welcome_post_tree: RatchetTree,
     group_info: GroupInfo,
     eve_kp: KeyPackage,
     eve_sec: KeyPackageSecrets,
@@ -320,6 +326,58 @@ fn build_mock_fixture(suite: CipherSuite) -> MockFixture {
         panic!("expected Welcome");
     };
 
+    // Recover GroupSecrets & GroupInfo from the real Welcome so artifact kind 4 can mutate
+    // GroupInfo/GroupSecrets and legitimately re-seal them past HPKE + AEAD decryption.
+    let gs_bytes = hpke::decrypt_with_label::<FastMockCryptoProvider>(
+        suite,
+        eve_sec.init_sk.as_array(),
+        b"Welcome",
+        &welcome.encrypted_group_info,
+        &welcome.secrets[0].encrypted_group_secrets,
+    )
+    .expect("decrypt welcome group_secrets");
+    let welcome_gs = GroupSecrets::from_bytes(gs_bytes.as_slice()).expect("decode group_secrets");
+    let psk_secret = compute_psk_secret::<FastMockCryptoProvider>(suite, &[]).expect("empty psk");
+    let member_secret = FastMockCryptoProvider::hkdf_extract(
+        suite,
+        welcome_gs.joiner_secret.as_slice(),
+        psk_secret.as_slice(),
+    );
+    let welcome_secret =
+        derive_secret::<FastMockCryptoProvider>(suite, member_secret.as_slice(), b"welcome")
+            .expect("welcome secret");
+    let (wkey, wnonce) =
+        EpochSecrets::welcome_key_nonce::<FastMockCryptoProvider>(suite, welcome_secret.as_slice())
+            .expect("welcome key/nonce");
+    let gi_plain = FastMockCryptoProvider::aead_open(
+        suite,
+        wkey.as_slice(),
+        wnonce.as_slice(),
+        &[],
+        &welcome.encrypted_group_info,
+    )
+    .expect("decrypt welcome group_info");
+    let welcome_gi_inline = GroupInfo::from_bytes(&gi_plain).expect("decode welcome group_info");
+    let welcome_post_tree = welcome_gi_inline
+        .extensions
+        .iter()
+        .find(|e| e.extension_type == Extension::RATCHET_TREE)
+        .and_then(|e| RatchetTree::decode_wire(&e.extension_data).ok())
+        .expect("welcome inline ratchet_tree");
+    let mut welcome_gi_treeless = welcome_gi_inline.clone();
+    welcome_gi_treeless
+        .extensions
+        .retain(|e| e.extension_type != Extension::RATCHET_TREE);
+    let gi_tl_tbs = welcome_gi_treeless.encode_tbs().expect("treeless gi tbs");
+    welcome_gi_treeless.signature = sign_with_label::<FastMockCryptoProvider>(
+        suite,
+        &alice_seed,
+        b"GroupInfoTBS",
+        &gi_tl_tbs,
+        &mut rng,
+    )
+    .expect("sign treeless gi");
+
     // Build a valid GroupInfo exported by Alice
     let gi_wire = alice
         .export_group_info(true, true, &mut rng)
@@ -350,6 +408,10 @@ fn build_mock_fixture(suite: CipherSuite) -> MockFixture {
         priv_commit_content,
         priv_commit_conf_tag,
         welcome: *welcome,
+        welcome_gs,
+        welcome_gi_inline,
+        welcome_gi_treeless,
+        welcome_post_tree,
         group_info: *group_info,
         eve_kp,
         eve_sec,
@@ -991,12 +1053,119 @@ fn reseal_private_message(
     .ok()
 }
 
+/// Re-seal `(gi, gs)` into a valid `MlsMessage(Welcome)` for `fix.eve_kp` so mutated
+/// `GroupInfo` / `GroupSecrets` penetrate past HPKE + AEAD decryption into deep Welcome checks.
+fn reseal_welcome(
+    fix: &MockFixture,
+    gi: &GroupInfo,
+    gs: &GroupSecrets,
+    seed: u64,
+) -> Option<Vec<u8>> {
+    let mut psk_pairs = Vec::with_capacity(gs.psks.len());
+    for pid in &gs.psks {
+        if let Some(val) = psk_lookup(pid) {
+            psk_pairs.push((pid.clone(), val));
+        }
+    }
+    let psk_secret = compute_psk_secret::<FastMockCryptoProvider>(fix.suite, &psk_pairs).ok()?;
+    let member_secret = FastMockCryptoProvider::hkdf_extract(
+        fix.suite,
+        gs.joiner_secret.as_slice(),
+        psk_secret.as_slice(),
+    );
+    let welcome_secret =
+        derive_secret::<FastMockCryptoProvider>(fix.suite, member_secret.as_slice(), b"welcome")
+            .ok()?;
+    let (wkey, wnonce) = EpochSecrets::welcome_key_nonce::<FastMockCryptoProvider>(
+        fix.suite,
+        welcome_secret.as_slice(),
+    )
+    .ok()?;
+    let gi_bytes = gi.to_bytes().ok()?;
+    let encrypted_group_info = FastMockCryptoProvider::aead_seal(
+        fix.suite,
+        wkey.as_slice(),
+        wnonce.as_slice(),
+        &[],
+        &gi_bytes,
+    )
+    .ok()?;
+    let gs_bytes = gs.to_bytes().ok()?;
+    let mut rng = FuzzRng(seed);
+    let enc_gs = hpke::encrypt_with_label::<FastMockCryptoProvider>(
+        fix.suite,
+        &fix.eve_kp.init_key,
+        b"Welcome",
+        &encrypted_group_info,
+        &gs_bytes,
+        &mut rng,
+    )
+    .ok()?;
+    let kp_ref =
+        make_key_package_ref::<FastMockCryptoProvider>(fix.suite, &fix.eve_kp.to_bytes().ok()?)
+            .ok()?;
+    let w = Welcome {
+        cipher_suite: fix.suite,
+        secrets: vec![EncryptedGroupSecrets {
+            new_member: kp_ref,
+            encrypted_group_secrets: enc_gs,
+        }],
+        encrypted_group_info,
+    };
+    MlsMessage {
+        version: ProtocolVersion::Mls10,
+        body: MlsMessageBody::Welcome(Box::new(w)),
+    }
+    .to_bytes()
+    .ok()
+}
+
+/// Insert a TLV `(tag, value)` INSIDE a Snapshot v2 payload's length-prefixed TLV container and
+/// return the rebuilt payload (ready for domain-separated MAC).
+fn append_snapshot_tlv(payload: &[u8], tag: u16, value: &[u8]) -> Option<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let magic = r.read_fixed::<4>().ok()?;
+    let version = r.read_u16().ok()?;
+    let suite = CipherSuite::decode(&mut r).ok()?;
+    let gid = r.read_opaque().ok()?;
+    let epoch = r.read_u64().ok()?;
+    let revision = r.read_u64().ok()?;
+    let tlv_bytes = r.read_opaque().ok()?;
+    r.finish().ok()?;
+
+    let mut new_tlvs = Writer::with_capacity(tlv_bytes.len() + 2 + value.len() + 4);
+    new_tlvs.write_bytes(&tlv_bytes);
+    new_tlvs.write_u16(tag);
+    new_tlvs.write_opaque(value).ok()?;
+
+    let mut out = Writer::with_capacity(payload.len() + 2 + value.len() + 8);
+    out.write_bytes(&magic);
+    out.write_u16(version);
+    suite.encode(&mut out).ok()?;
+    out.write_opaque(&gid).ok()?;
+    out.write_u64(epoch);
+    out.write_u64(revision);
+    if new_tlvs.as_slice().len() > MAX_SNAPSHOT_BYTES {
+        return None;
+    }
+    out.write_opaque(new_tlvs.as_slice()).ok()?;
+    Some(out.into_bytes())
+}
+
+/// Re-sign a Snapshot v2 payload using the exact 3-chunk domain-separated MAC format used in production.
+fn remac_snapshot<P: CryptoProvider>(payload: &[u8]) -> Option<Vec<u8>> {
+    let mac = P::hmac_sha256_chunks(&SNAP_MAC_KEY, &[payload, &0u64.to_be_bytes(), &[]]).ok()?;
+    let mut signed = Vec::with_capacity(payload.len() + 32);
+    signed.extend_from_slice(payload);
+    signed.extend_from_slice(&mac);
+    Some(signed)
+}
+
 /// Exercise raw harvested wire/snapshot blobs directly against the active real `CryptoProvider`.
 fn fuzz_raw_wire_with_real_provider<P: CryptoProvider>(data: &[u8]) {
     if data.is_empty() {
         return;
     }
-    let suite = CipherSuite::ALL[(data[0] as usize) % 4];
 
     if let Ok(mut msg) = MlsMessage::from_bytes(data) {
         let re = msg.to_bytes().expect("valid MlsMessage must re-encode");
@@ -1044,24 +1213,26 @@ fn fuzz_raw_wire_with_real_provider<P: CryptoProvider>(data: &[u8]) {
     }
 
     if let Ok(tree) = RatchetTree::decode_wire(data) {
-        let _ = tree.validate::<P>(suite, b"struct-wire-gid");
+        // Validate across all 4 suites so harvested trees match their true cipher suite + group_id.
+        for s in CipherSuite::ALL {
+            let _ = tree.validate::<P>(s, b"struct-wire-gid");
+        }
         let mut cur = ByteCursor::new(data);
         if let Some(mutated_wire) = mutate_tree_to_wire(&tree, &mut cur)
             && let Ok(mutated_tree) = RatchetTree::decode_wire(&mutated_wire)
         {
-            let _ = mutated_tree.validate::<P>(suite, b"struct-wire-gid");
+            for s in CipherSuite::ALL {
+                let _ = mutated_tree.validate::<P>(s, b"struct-wire-gid");
+            }
         }
     }
 
-    if data.len() > 36 && (&data[..4] == b"RMLS" || &data[..4] == b"RMSC") {
-        let payload = &data[..data.len() - 32];
-        if let Ok(mac) = P::hmac_sha256_chunks(&SNAP_MAC_KEY, &[payload, &0u64.to_be_bytes()]) {
-            let mut signed = Vec::with_capacity(payload.len() + 32);
-            signed.extend_from_slice(payload);
-            signed.extend_from_slice(&mac);
-            let _ = Group::<P>::restore_verified(&signed, &SNAP_MAC_KEY, None, 0, 0);
-            let _ = StagedCommit::<P>::import_verified(&signed, &SNAP_MAC_KEY, &[], 0);
-        }
+    if data.len() > 36
+        && (&data[..4] == b"RMLS" || &data[..4] == b"RMSC")
+        && let Some(signed) = remac_snapshot::<P>(&data[..data.len() - 32])
+    {
+        let _ = Group::<P>::restore_verified(&signed, &SNAP_MAC_KEY, None, 0, 0);
+        let _ = StagedCommit::<P>::import_verified(&signed, &SNAP_MAC_KEY, &[], 0);
     }
 }
 
@@ -1264,50 +1435,178 @@ pub fn run_structured_wire_fuzz<P: CryptoProvider>(data: &[u8]) {
             }
         }
         4 => {
-            // Mutated Welcome + optional out-of-band mutated RatchetTree
-            let mut w = fix.welcome.clone();
+            // Welcome: unmutated join + re-sealed deep GroupInfo/GroupSecrets/OOB-tree mutations
+            // + Layer 1/2 wire/crypto corruption!
             match cur.next_u8() % 5 {
-                0 => w.cipher_suite = CipherSuite::ALL[(suite_idx + 1) % 4],
-                1 => w.secrets.clear(),
-                2 => {
-                    if let Some(s) = w.secrets.first_mut()
-                        && !s.encrypted_group_secrets.ciphertext.is_empty()
+                0 => {
+                    // Unmodified valid Welcome (inline or tree-less with valid OOB post-Add tree)
+                    let use_treeless = (flags & 0x08) != 0;
+                    let (gi, oob) = if use_treeless {
+                        (&fix.welcome_gi_treeless, Some(fix.welcome_post_tree.clone()))
+                    } else {
+                        (&fix.welcome_gi_inline, None)
+                    };
+                    if let Some(wire) = reseal_welcome(fix, gi, &fix.welcome_gs, u64::from(cur.next_u32())) {
+                        let _ = Group::<FastMockCryptoProvider>::join_from_welcome(
+                            &wire,
+                            &fix.eve_kp,
+                            &fix.eve_sec,
+                            oob,
+                            GroupConfig::default(),
+                            &psk_lookup,
+                        );
+                    }
+                }
+                1 => {
+                    // Mutate GroupInfo inside a legitimately re-sealed Welcome (reaches deep welcome.rs!)
+                    let mut gi = fix.welcome_gi_inline.clone();
+                    match cur.next_u8() % 6 {
+                        0 => mutate_extensions(&mut gi.extensions, &mut cur),
+                        1 => mutate_extensions(&mut gi.group_context.extensions, &mut cur),
+                        2 => {
+                            if let Some(tb) = mutate_tree_to_wire(&fix.welcome_post_tree, &mut cur) {
+                                gi.extensions
+                                    .retain(|e| e.extension_type != Extension::RATCHET_TREE);
+                                gi.extensions.push(Extension {
+                                    extension_type: Extension::RATCHET_TREE,
+                                    extension_data: tb,
+                                });
+                            }
+                        }
+                        3 => gi.signer = u32::from(cur.next_u8() % 16),
+                        4 => gi.group_context.tree_hash = cur.next_bytes(fix.suite.hash_len()),
+                        _ => {
+                            if !gi.confirmation_tag.is_empty() {
+                                gi.confirmation_tag[0] ^= 0xFF;
+                            }
+                        }
+                    }
+                    if corrupt_bits == 0
+                        && let Ok(tbs) = gi.encode_tbs()
                     {
-                        s.encrypted_group_secrets.ciphertext[0] ^= 0xFF;
+                        let mut rng = FuzzRng(u64::from(cur.next_u32()));
+                        if let Ok(sig) = sign_with_label::<FastMockCryptoProvider>(
+                            fix.suite,
+                            &fix.alice_seed,
+                            b"GroupInfoTBS",
+                            &tbs,
+                            &mut rng,
+                        ) {
+                            gi.signature = sig;
+                        }
+                    }
+                    if let Some(wire) =
+                        reseal_welcome(fix, &gi, &fix.welcome_gs, u64::from(cur.next_u32()))
+                    {
+                        let wire = maybe_corrupt_wire(wire, &mut cur);
+                        let _ = Group::<FastMockCryptoProvider>::join_from_welcome(
+                            &wire,
+                            &fix.eve_kp,
+                            &fix.eve_sec,
+                            None,
+                            GroupConfig::default(),
+                            &psk_lookup,
+                        );
+                    }
+                }
+                2 => {
+                    // Tree-less re-sealed Welcome + mutated out-of-band RatchetTree (reaches external_tree!)
+                    let oob_tree = mutate_tree_to_wire(&fix.welcome_post_tree, &mut cur)
+                        .and_then(|tb| RatchetTree::decode_wire(&tb).ok());
+                    if let Some(wire) = reseal_welcome(
+                        fix,
+                        &fix.welcome_gi_treeless,
+                        &fix.welcome_gs,
+                        u64::from(cur.next_u32()),
+                    ) {
+                        let _ = Group::<FastMockCryptoProvider>::join_from_welcome(
+                            &wire,
+                            &fix.eve_kp,
+                            &fix.eve_sec,
+                            oob_tree,
+                            GroupConfig::default(),
+                            &psk_lookup,
+                        );
                     }
                 }
                 3 => {
-                    if !w.encrypted_group_info.is_empty() {
-                        let idx = usize::from(cur.next_u8()) % w.encrypted_group_info.len();
-                        w.encrypted_group_info[idx] ^= 0x01;
+                    // Mutate GroupSecrets (PSKs, path_secret, joiner_secret) and re-seal to Eve
+                    let mut gs = fix.welcome_gs.clone();
+                    match cur.next_u8() % 4 {
+                        0 => {
+                            let psk = PreSharedKeyId {
+                                psk: Psk::External(b"struct-ext-psk".to_vec()),
+                                psk_nonce: cur.next_bytes(fix.suite.hash_len()),
+                            };
+                            gs.psks.push(psk.clone());
+                            if (flags & 0x10) != 0 {
+                                gs.psks.push(psk); // Duplicate PSK
+                            }
+                        }
+                        1 => {
+                            gs.psks.push(PreSharedKeyId {
+                                psk: Psk::External(b"missing-psk".to_vec()),
+                                psk_nonce: cur.next_bytes(fix.suite.hash_len()),
+                            });
+                        }
+                        2 => {
+                            gs.path_secret = Some(SecretBytes::new(cur.next_bytes_mod(64)));
+                        }
+                        _ => {
+                            gs.joiner_secret = SecretBytes::new(cur.next_bytes_mod(16));
+                        }
+                    }
+                    if let Some(wire) = reseal_welcome(
+                        fix,
+                        &fix.welcome_gi_inline,
+                        &gs,
+                        u64::from(cur.next_u32()),
+                    ) {
+                        let _ = Group::<FastMockCryptoProvider>::join_from_welcome(
+                            &wire,
+                            &fix.eve_kp,
+                            &fix.eve_sec,
+                            None,
+                            GroupConfig::default(),
+                            &psk_lookup,
+                        );
                     }
                 }
                 _ => {
-                    if let Some(s) = w.secrets.first_mut() {
-                        s.new_member = cur.next_bytes(fix.suite.hash_len());
+                    // Layer 1/2 wire & crypto rejection mutations
+                    let mut w = fix.welcome.clone();
+                    match cur.next_u8() % 4 {
+                        0 => w.cipher_suite = CipherSuite::ALL[(suite_idx + 1) % 4],
+                        1 => w.secrets.clear(),
+                        2 => {
+                            if let Some(s) = w.secrets.first_mut()
+                                && !s.encrypted_group_secrets.ciphertext.is_empty()
+                            {
+                                s.encrypted_group_secrets.ciphertext[0] ^= 0xFF;
+                            }
+                        }
+                        _ => {
+                            if let Some(s) = w.secrets.first_mut() {
+                                s.new_member = cur.next_bytes(fix.suite.hash_len());
+                            }
+                        }
+                    }
+                    let w_msg = MlsMessage {
+                        version: ProtocolVersion::Mls10,
+                        body: MlsMessageBody::Welcome(Box::new(w)),
+                    };
+                    if let Ok(wire) = w_msg.to_bytes() {
+                        let wire = maybe_corrupt_wire(wire, &mut cur);
+                        let _ = Group::<FastMockCryptoProvider>::join_from_welcome(
+                            &wire,
+                            &fix.eve_kp,
+                            &fix.eve_sec,
+                            None,
+                            GroupConfig::default(),
+                            &psk_lookup,
+                        );
                     }
                 }
-            }
-            let oob_tree = if (flags & 0x08) != 0 {
-                mutate_tree_to_wire(&fix.tree, &mut cur)
-                    .and_then(|tb| RatchetTree::decode_wire(&tb).ok())
-            } else {
-                None
-            };
-            let w_msg = MlsMessage {
-                version: ProtocolVersion::Mls10,
-                body: MlsMessageBody::Welcome(Box::new(w)),
-            };
-            if let Ok(wire) = w_msg.to_bytes() {
-                let wire = maybe_corrupt_wire(wire, &mut cur);
-                let _ = Group::<FastMockCryptoProvider>::join_from_welcome(
-                    &wire,
-                    &fix.eve_kp,
-                    &fix.eve_sec,
-                    oob_tree,
-                    GroupConfig::default(),
-                    &psk_lookup,
-                );
             }
         }
         5 => {
@@ -1425,42 +1724,47 @@ pub fn run_structured_wire_fuzz<P: CryptoProvider>(data: &[u8]) {
                 let _ = tree.validate_structure_for_suite(fix.suite);
             }
 
-            // Mutate a real Snapshot v2 payload and re-MAC so we penetrate into TLV decoding
+            // Mutate a real Snapshot v2 payload inside the TLV container and re-MAC with exact
+            // 3-chunk streaming HMAC so mutations penetrate directly into Snapshot TLV decoding.
             let snap_full = &fix.bob_pre_snapshot;
             if snap_full.len() > 40 {
-                let mut payload = snap_full[..snap_full.len() - 32].to_vec();
-                let n_flips = 1 + usize::from(cur.next_u8() % 4);
-                for _ in 0..n_flips {
-                    let off = 6 + (usize::from(cur.next_u16()) % (payload.len() - 6));
-                    payload[off] ^= cur.next_u8() | 1;
-                }
-                if (flags & 0x20) != 0 {
-                    // Append an unknown critical (0x80FF) or optional (0x00FF) TLV
-                    let tag: u16 = if (cur.next_u8() & 1) == 0 {
-                        0x80FF
-                    } else {
-                        0x00FF
-                    };
-                    payload.extend_from_slice(&tag.to_be_bytes());
-                    payload.extend_from_slice(&4u32.to_be_bytes());
-                    payload.extend_from_slice(&[1, 2, 3, 4]);
-                }
-                if let Ok(mac) = FastMockCryptoProvider::hmac_sha256_chunks(
-                    &SNAP_MAC_KEY,
-                    &[&payload, &0u64.to_be_bytes()],
-                ) {
-                    let mut signed = Vec::with_capacity(payload.len() + 32);
-                    signed.extend_from_slice(&payload);
-                    signed.extend_from_slice(&mac);
-                    if let Ok(restored) = Group::<FastMockCryptoProvider>::restore_verified(
+                let base_payload = &snap_full[..snap_full.len() - 32];
+                let payload = match cur.next_u8() % 4 {
+                    0 => {
+                        // Unmodified payload re-MACed (must restore cleanly!)
+                        base_payload.to_vec()
+                    }
+                    1 => {
+                        // Properly insert an unknown optional (0x00FF) or critical (0x80FF) TLV inside container
+                        let tag: u16 = if (cur.next_u8() & 1) == 0 {
+                            0x80FF
+                        } else {
+                            0x00FF
+                        };
+                        append_snapshot_tlv(base_payload, tag, &[1, 2, 3, 4])
+                            .unwrap_or_else(|| base_payload.to_vec())
+                    }
+                    _ => {
+                        // Flip 1..=4 bytes inside payload body
+                        let mut p = base_payload.to_vec();
+                        let n_flips = 1 + usize::from(cur.next_u8() % 4);
+                        for _ in 0..n_flips {
+                            let off = 6 + (usize::from(cur.next_u16()) % (p.len() - 6));
+                            p[off] ^= cur.next_u8() | 1;
+                        }
+                        p
+                    }
+                };
+                if let Some(signed) = remac_snapshot::<FastMockCryptoProvider>(&payload)
+                    && let Ok(restored) = Group::<FastMockCryptoProvider>::restore_verified(
                         &signed,
                         &SNAP_MAC_KEY,
                         None,
                         0,
                         0,
-                    ) {
-                        let _ = restored.snapshot(&SNAP_MAC_KEY);
-                    }
+                    )
+                {
+                    let _ = restored.snapshot(&SNAP_MAC_KEY);
                 }
             }
 
@@ -1474,6 +1778,7 @@ pub fn run_structured_wire_fuzz<P: CryptoProvider>(data: &[u8]) {
 mod tests {
     use super::*;
     use rmls::crypto::RustCryptoProvider;
+    use rmls::types::Error;
 
     #[test]
     fn structured_wire_exercises_all_suites_and_artifacts_without_panic() {
@@ -1487,6 +1792,198 @@ mod tests {
                     run_structured_wire_fuzz::<RustCryptoProvider>(&input);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn structured_wire_penetrates_past_crypto_into_deep_validation_all_suites() {
+        for fix in mock_fixtures() {
+            let mut cur = ByteCursor::new(&[1, 2, 3, 4, 5, 6, 7, 8]);
+
+            // 1. Snapshot v2: unmodified re-MAC restores Ok; unknown optional TLV (0x00FF) restores Ok
+            //    with preserved TLV; unknown critical TLV (0x80FF) returns UnknownCriticalTlv (NOT InvalidMac).
+            let base_payload = &fix.bob_pre_snapshot[..fix.bob_pre_snapshot.len() - 32];
+            let remaced = remac_snapshot::<FastMockCryptoProvider>(base_payload).unwrap();
+            let restored = Group::<FastMockCryptoProvider>::restore_verified(
+                &remaced,
+                &SNAP_MAC_KEY,
+                Some(fix.bob_group.group_id()),
+                0,
+                0,
+            )
+            .expect("unmodified re-MACed snapshot must restore");
+            assert_eq!(restored.snapshot(&SNAP_MAC_KEY).unwrap().as_slice(), remaced.as_slice());
+
+            let opt_payload = append_snapshot_tlv(base_payload, 0x00FF, &[1, 2, 3, 4]).unwrap();
+            let opt_signed = remac_snapshot::<FastMockCryptoProvider>(&opt_payload).unwrap();
+            let opt_restored = Group::<FastMockCryptoProvider>::restore_verified(
+                &opt_signed,
+                &SNAP_MAC_KEY,
+                Some(fix.bob_group.group_id()),
+                0,
+                0,
+            )
+            .expect("unknown optional TLV inside container must restore");
+            assert_eq!(opt_restored.unknown_optional_tlvs(), &[(0x00FF, vec![1, 2, 3, 4])]);
+
+            let crit_payload = append_snapshot_tlv(base_payload, 0x80FF, &[1, 2, 3, 4]).unwrap();
+            let crit_signed = remac_snapshot::<FastMockCryptoProvider>(&crit_payload).unwrap();
+            assert_eq!(
+                Group::<FastMockCryptoProvider>::restore_verified(
+                    &crit_signed,
+                    &SNAP_MAC_KEY,
+                    Some(fix.bob_group.group_id()),
+                    0,
+                    0,
+                )
+                .err(),
+                Some(Error::UnknownCriticalTlv(0x80FF))
+            );
+
+            // 2. Welcome: unmodified inline & tree-less join Ok; re-sealed mutated GroupInfo reaches
+            //    deep InvalidTreeHash; tree-less Welcome with mutated OOB tree rejects tree_hash.
+            let w_inline = reseal_welcome(fix, &fix.welcome_gi_inline, &fix.welcome_gs, 1).unwrap();
+            let joined_inline = Group::<FastMockCryptoProvider>::join_from_welcome(
+                &w_inline,
+                &fix.eve_kp,
+                &fix.eve_sec,
+                None,
+                GroupConfig::default(),
+                &psk_lookup,
+            )
+            .expect("unmodified inline Welcome must join");
+            assert_eq!(joined_inline.group_id(), fix.bob_group.group_id());
+
+            let w_treeless =
+                reseal_welcome(fix, &fix.welcome_gi_treeless, &fix.welcome_gs, 2).unwrap();
+            let joined_tl = Group::<FastMockCryptoProvider>::join_from_welcome(
+                &w_treeless,
+                &fix.eve_kp,
+                &fix.eve_sec,
+                Some(fix.welcome_post_tree.clone()),
+                GroupConfig::default(),
+                &psk_lookup,
+            )
+            .expect("unmodified tree-less Welcome with valid OOB tree must join");
+            assert_eq!(joined_tl.tree_hash(), joined_inline.tree_hash());
+
+            let mut bad_gi = fix.welcome_gi_inline.clone();
+            bad_gi.group_context.tree_hash[0] ^= 0xFF;
+            let bad_tbs = bad_gi.encode_tbs().unwrap();
+            let mut rng = FuzzRng(42);
+            bad_gi.signature = sign_with_label::<FastMockCryptoProvider>(
+                fix.suite,
+                &fix.alice_seed,
+                b"GroupInfoTBS",
+                &bad_tbs,
+                &mut rng,
+            )
+            .unwrap();
+            let w_bad_th = reseal_welcome(fix, &bad_gi, &fix.welcome_gs, 3).unwrap();
+            assert_eq!(
+                Group::<FastMockCryptoProvider>::join_from_welcome(
+                    &w_bad_th,
+                    &fix.eve_kp,
+                    &fix.eve_sec,
+                    None,
+                    GroupConfig::default(),
+                    &psk_lookup,
+                )
+                .err(),
+                Some(Error::InvalidTreeHash)
+            );
+
+            // Tree-less Welcome with wrong OOB tree (pre-Add tree instead of post-Add tree)
+            assert_eq!(
+                Group::<FastMockCryptoProvider>::join_from_welcome(
+                    &w_treeless,
+                    &fix.eve_kp,
+                    &fix.eve_sec,
+                    Some(fix.tree.clone()),
+                    GroupConfig::default(),
+                    &psk_lookup,
+                )
+                .err(),
+                Some(Error::InvalidTreeHash)
+            );
+
+            // 3. PublicMessage Commit: re-signed Commit missing required UpdatePath reaches Layer 3
+            //    MissingUpdatePath (NOT InvalidSignature/InvalidMac) and preserves exact live state!
+            let mut bad_commit_content = fix.pub_commit.content.clone();
+            if let FramedContentBody::Commit(ref mut c) = bad_commit_content.body {
+                c.proposals.push(ProposalOrRef::Proposal(Box::new(Proposal::Remove(2))));
+                c.path = None;
+            }
+            let bad_commit_wire = resign_public_message(
+                fix,
+                bad_commit_content,
+                fix.pub_commit.auth.confirmation_tag.clone(),
+                &fix.alice_seed,
+                0,
+                &mut cur,
+            )
+            .unwrap();
+            let mut bob = fix.bob_group.clone();
+            assert_eq!(
+                bob.process_message(&bad_commit_wire, Some(100), &psk_lookup)
+                    .err(),
+                Some(Error::MissingUpdatePath)
+            );
+            assert_eq!(
+                bob.snapshot(&SNAP_MAC_KEY).unwrap().as_slice(),
+                fix.bob_pre_snapshot.as_slice()
+            );
+
+            // 4. PrivateMessage Application: nonzero padding returns NonzeroPadding with zero ratchet burn.
+            let app_content = FramedContent {
+                group_id: fix.bob_group.group_id().to_vec(),
+                epoch: fix.bob_group.epoch(),
+                sender: Sender::Member(0),
+                authenticated_data: vec![],
+                body: FramedContentBody::Application(b"hi".to_vec()),
+            };
+            let bad_pad_wire = reseal_private_message(
+                fix,
+                app_content,
+                None,
+                &fix.alice_seed,
+                &[0, 1],
+                0,
+                &mut cur,
+            )
+            .unwrap();
+            let mut bob2 = fix.bob_group.clone();
+            assert_eq!(
+                bob2.process_message(&bad_pad_wire, Some(100), &psk_lookup)
+                    .err(),
+                Some(Error::NonzeroPadding)
+            );
+            assert_eq!(
+                bob2.snapshot(&SNAP_MAC_KEY).unwrap().as_slice(),
+                fix.bob_pre_snapshot.as_slice()
+            );
+
+            // 5. KeyPackage: re-signed KeyPackage with init_key == encryption_key returns InvalidKeyPackage.
+            let mut bad_kp = fix.eve_kp.clone();
+            bad_kp.init_key = bad_kp.leaf_node.encryption_key.clone();
+            let kp_tbs = bad_kp.encode_tbs().unwrap();
+            bad_kp.signature = sign_with_label::<FastMockCryptoProvider>(
+                fix.suite,
+                &fix.eve_seed,
+                b"KeyPackageTBS",
+                &kp_tbs,
+                &mut rng,
+            )
+            .unwrap();
+            assert_eq!(
+                rmls::commit::validate_key_package::<FastMockCryptoProvider>(
+                    fix.suite,
+                    &bad_kp,
+                    &fix.bob_group.group_context().extensions,
+                    Some(100),
+                ),
+                Err(Error::InvalidKeyPackage)
+            );
         }
     }
 }

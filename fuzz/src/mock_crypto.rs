@@ -2,13 +2,14 @@
 //!
 //! NEVER lives in `rmls` production `src/`. Preserves exact RFC 9420 / PQ-08 byte sizes for
 //! keys, signatures, HPKE ciphertexts, hashes, and AEAD tags while replacing heavy elliptic-curve
-//! and lattice arithmetic with an unrolled 4-lane 64-bit mixer so stateful protocol fuzzing runs
-//! at 1,000+ exec/s while still enforcing:
+//! and lattice arithmetic with an unrolled 4-lane 64-bit mixer (~10x faster per worker under ASan
+//! on PQ suite `0x0020`, ~109 exec/s per worker / 653 exec/s across 6 workers with `-s none -a`,
+//! and ~183 exec/s per worker / 1,099 exec/s across 6 workers with `-s none -O`) while still enforcing:
 //! - Exact key, signature, ciphertext, and hash lengths per cipher suite
 //! - X25519 small-order public key rejection and DH commutativity
 //! - FIPS 203 §7.2 ML-KEM-768 encapsulation key validation and tamper-sensitive decapsulation
 //! - AEAD key/nonce/AAD/ciphertext tag authentication
-//! - Domain-separated streaming HMAC-SHA256 for Snapshot v2 and StagedCommit MAC checks
+//! - Streaming-equivalent HMAC-SHA256 for Snapshot v2 and StagedCommit MAC checks
 //! - Key/message/suite-bound signature verification (any bit flip fails `verify_raw`)
 
 use rand_core::CryptoRng;
@@ -30,6 +31,62 @@ fn splitmix(mut x: u64) -> u64 {
 /// Ultra-fast 4-lane 64-bit ARX/multiply mixer (32 bytes per loop step) for fuzzing only.
 struct FastHasher {
     s: [u64; 4],
+}
+
+/// Streaming 32-byte-buffered wrapper around `FastHasher` so arbitrarily split chunk lists
+/// (e.g. `[a, b, &[]]` vs `[a || b]`) hash identically, matching real streaming HMAC-SHA256.
+struct StreamingFastHasher {
+    inner: FastHasher,
+    buf: [u8; 32],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl StreamingFastHasher {
+    #[inline]
+    fn new(domain: &[u8], key: &[u8]) -> Self {
+        let mut inner = FastHasher::new(domain);
+        inner.absorb_framed(key);
+        Self {
+            inner,
+            buf: [0u8; 32],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (32 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 32 {
+                self.inner.absorb(&self.buf);
+                self.buf_len = 0;
+            }
+        }
+        let (blocks, rem) = data.as_chunks::<32>();
+        if !blocks.is_empty() {
+            let whole_len = blocks.len() * 32;
+            self.inner.absorb(&data[..whole_len]);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
+    }
+
+    #[inline]
+    fn finish_32(mut self) -> [u8; 32] {
+        if self.buf_len > 0 {
+            self.inner.absorb(&self.buf[..self.buf_len]);
+        }
+        self.inner.absorb_u64(self.total_len);
+        self.inner.squeeze_32()
+    }
 }
 
 impl FastHasher {
@@ -255,13 +312,11 @@ impl CryptoProvider for FastMockCryptoProvider {
     }
 
     fn hmac_sha256_chunks(key: &[u8], chunks: &[&[u8]]) -> Result<[u8; 32]> {
-        let mut h = FastHasher::new(b"hmac_chunks");
-        h.absorb_framed(key);
-        h.absorb_u64(chunks.len() as u64);
+        let mut h = StreamingFastHasher::new(b"hmac_chunks", key);
         for c in chunks {
-            h.absorb_framed(c);
+            h.update(c);
         }
-        Ok(h.squeeze_32())
+        Ok(h.finish_32())
     }
 
     fn hkdf_extract(suite: CipherSuite, salt: &[u8], ikm: &[u8]) -> SecretBytes {
@@ -572,5 +627,28 @@ mod tests {
         bad_ct[500] ^= 0x01;
         let ss_bad = FastMockCryptoProvider::mlkem768_decaps(&s64, &bad_ct).unwrap();
         assert_ne!(ss1.as_slice(), ss_bad.as_slice());
+
+        // Streaming equivalence for hmac_sha256_chunks (including empty trailing AAD slice)
+        let key = [0x42u8; 32];
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!!";
+        let aad_len = 0u64.to_be_bytes();
+        let combined = [payload.as_slice(), &aad_len].concat();
+        let mac_two =
+            FastMockCryptoProvider::hmac_sha256_chunks(&key, &[payload, &aad_len]).unwrap();
+        let mac_three =
+            FastMockCryptoProvider::hmac_sha256_chunks(&key, &[payload, &aad_len, &[]]).unwrap();
+        let mac_one = FastMockCryptoProvider::hmac_sha256_chunks(&key, &[&combined]).unwrap();
+        let mac_split = FastMockCryptoProvider::hmac_sha256_chunks(
+            &key,
+            &[&payload[..7], &payload[7..35], &payload[35..], &aad_len],
+        )
+        .unwrap();
+        assert_eq!(mac_two, mac_three);
+        assert_eq!(mac_two, mac_one);
+        assert_eq!(mac_two, mac_split);
+        let mac_diff_aad =
+            FastMockCryptoProvider::hmac_sha256_chunks(&key, &[payload, &1u64.to_be_bytes(), b"x"])
+                .unwrap();
+        assert_ne!(mac_two, mac_diff_aad);
     }
 }

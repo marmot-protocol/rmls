@@ -56,7 +56,7 @@ Options:
   --workers <n>         Parallel libFuzzer worker processes (env: WORKERS, default: P-cores)
   --jobs <n>            Total libFuzzer jobs (env: JOBS, default: WORKERS)
   --backend <mode>      rustcrypto | libcrux-pq | both (env: BACKEND, default: both)
-  --sanitizer <mode>    address | none (env: SANITIZER, default: address; use none for max exec/s on pure-Rust fast targets)
+  --sanitizer <mode>    address | none (env: SANITIZER, default: address; none keeps -a overflow/debug checks enabled while skipping ASan allocator unwinding)
   --targets "<list>"    Space-separated target list (env: TARGETS)
   --max-len <bytes>     libFuzzer -max_len (env: MAX_LEN, default: 65536)
   --merge               After fuzzing, cmin live-corpus and -merge=1 new coverage into fuzz/corpus/
@@ -101,7 +101,8 @@ run_backend() {
         echo "=== Fuzzing target=$t backend=$b sanitizer=$SANITIZER duration=${DURATION}s workers=$WORKERS jobs=$JOBS ==="
         local san_args=(-s "$SANITIZER")
         if [[ "$SANITIZER" == "none" ]]; then
-            san_args+=(-O)
+            # Keep -a (debug assertions & arithmetic overflow checks) enabled while removing ASan unwinding overhead.
+            san_args+=(-a)
         fi
         local worker_args=()
         if [[ "$WORKERS" -gt 1 || "$JOBS" -gt 1 ]]; then
@@ -123,23 +124,24 @@ merge_live_corpora() {
     for t in "${TARGET_LIST[@]}"; do
         local seed_dir="$REPO_ROOT/fuzz/corpus/$t"
         mkdir -p "$seed_dir"
-        local live_dirs=()
         for b in rustcrypto libcrux-pq; do
             local d="$REPO_ROOT/fuzz/live-corpus/$b/$t"
             if [[ -d "$d" ]] && [[ -n "$(ls -A "$d" 2>/dev/null)" ]]; then
-                echo "  cmin: target=$t backend=$b"
-                cargo +nightly fuzz cmin --fuzz-dir "$REPO_ROOT/fuzz" "$t" "$d" -- -max_len="$MAX_LEN" || true
-                live_dirs+=("$d")
+                local feat_args=()
+                if [[ "$b" == "libcrux-pq" ]]; then
+                    feat_args=(--features libcrux-pq)
+                fi
+                echo "  cmin & merge: target=$t backend=$b"
+                cargo +nightly fuzz cmin --fuzz-dir "$REPO_ROOT/fuzz" ${feat_args[@]+"${feat_args[@]}"} \
+                    "$t" "$d" -- -max_len="$MAX_LEN" || true
+                local before_n after_n
+                before_n="$(find "$seed_dir" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+                cargo +nightly fuzz run --fuzz-dir "$REPO_ROOT/fuzz" ${feat_args[@]+"${feat_args[@]}"} \
+                    "$t" "$seed_dir" "$d" -- -merge=1 -max_len="$MAX_LEN"
+                after_n="$(find "$seed_dir" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+                echo "  merged $t ($b): $before_n -> $after_n seeds in fuzz/corpus/$t"
             fi
         done
-        if [[ ${#live_dirs[@]} -gt 0 ]]; then
-            local before_n after_n
-            before_n="$(find "$seed_dir" -maxdepth 1 -type f | wc -l | tr -d ' ')"
-            cargo +nightly fuzz run --fuzz-dir "$REPO_ROOT/fuzz" "$t" \
-                "$seed_dir" "${live_dirs[@]}" -- -merge=1 -max_len="$MAX_LEN"
-            after_n="$(find "$seed_dir" -maxdepth 1 -type f | wc -l | tr -d ' ')"
-            echo "  merged $t: $before_n -> $after_n seeds in fuzz/corpus/$t"
-        fi
     done
 
     # Cross-replay fast stateful corpus into real-crypto fuzz_stateful_group so fast runs enrich it too.

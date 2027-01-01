@@ -94,10 +94,21 @@ fn harvest_ietf_vectors(ietf_dir: &Path, wire_out: &Path, structured_out: &Path)
     let interesting_keys = [
         "\"ratchet_tree\"",
         "\"welcome\"",
+        "\"mls_welcome\"",
         "\"group_info\"",
+        "\"mls_group_info\"",
         "\"key_package\"",
+        "\"mls_key_package\"",
         "\"public_message\"",
+        "\"public_message_application\"",
+        "\"public_message_proposal\"",
+        "\"public_message_commit\"",
         "\"private_message\"",
+        "\"proposal_pub\"",
+        "\"proposal_priv\"",
+        "\"commit_pub\"",
+        "\"commit_priv\"",
+        "\"application_priv\"",
         "\"proposal\"",
         "\"commit\"",
         "\"mls_message\"",
@@ -105,6 +116,7 @@ fn harvest_ietf_vectors(ietf_dir: &Path, wire_out: &Path, structured_out: &Path)
         "\"tree\"",
     ];
     let mut count = 0usize;
+    let mut per_key: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     let mut paths: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
@@ -123,9 +135,10 @@ fn harvest_ietf_vectors(ietf_dir: &Path, wire_out: &Path, structured_out: &Path)
         let mut local_idx = 0usize;
         for line in text.lines() {
             let trimmed = line.trim();
-            if !interesting_keys.iter().any(|k| trimmed.starts_with(k)) {
+            let Some(&matched_key) = interesting_keys.iter().find(|k| trimmed.starts_with(*k))
+            else {
                 continue;
-            }
+            };
             let Some((_, rhs)) = trimmed.split_once(':') else {
                 continue;
             };
@@ -137,6 +150,7 @@ fn harvest_ietf_vectors(ietf_dir: &Path, wire_out: &Path, structured_out: &Path)
                 let name = format!("ietf_{stem}_{local_idx:04}");
                 write_seed(wire_out, &name, &blob);
                 write_seed(structured_out, &name, &blob);
+                *per_key.entry(matched_key).or_insert(0) += 1;
                 local_idx += 1;
                 count += 1;
                 if local_idx >= 64 {
@@ -144,6 +158,13 @@ fn harvest_ietf_vectors(ietf_dir: &Path, wire_out: &Path, structured_out: &Path)
                 }
             }
         }
+    }
+    if !per_key.is_empty() {
+        let summary: Vec<String> = per_key
+            .iter()
+            .map(|(k, v)| format!("{}={v}", k.trim_matches('"')))
+            .collect();
+        println!("IETF vector counts by key: {}", summary.join(", "));
     }
     count
 }
@@ -171,7 +192,7 @@ fn harvest_live_protocol_artifacts(out_root: &Path) -> usize {
 
         let mut alice = Group::<RustCryptoProvider>::create(
             suite,
-            format!("harvest-{tag}").into_bytes(),
+            b"struct-wire-gid".to_vec(),
             Credential::Basic(b"alice".to_vec()),
             &sa,
             caps(),
