@@ -423,7 +423,7 @@ pub fn validate_extensions(exts: &[Extension], site: ExtensionSite) -> Result<()
                 }
             }
             Extension::APP_DATA_DICTIONARY => {
-                let _ = decode_dictionary(&ext.extension_data, site)?;
+                let _ = scan_dictionary_builtin_slices(&ext.extension_data, site)?;
             }
             Extension::LAST_RESORT_LEGACY => {
                 if site != ExtensionSite::KeyPackage || !ext.extension_data.is_empty() {
@@ -485,9 +485,10 @@ struct DictBuiltins<'a> {
     safe_aad: Option<&'a [u8]>,
 }
 
-/// Zero-copy scan of a wire `AppDataDictionary` (extension 6), returning borrowed slices for
-/// `COMP_APP_COMPONENTS` (1) and `COMP_SAFE_AAD` (2) while validating strict ascending IDs and
-/// item count without cloning arbitrary component payloads.
+/// Zero-copy scan & full validation of a wire `AppDataDictionary` (extension 6), returning
+/// borrowed slices for `COMP_APP_COMPONENTS` (1) and `COMP_SAFE_AAD` (2) while enforcing every
+/// `decode_dictionary` invariant (strict ascending IDs, GREASE, component 1–5 payload syntax,
+/// and draft-11 §5 `app_components` declaration) without cloning arbitrary component payloads.
 fn scan_dictionary_builtin_slices(
     bytes: &[u8],
     site: ExtensionSite,
@@ -496,10 +497,12 @@ fn scan_dictionary_builtin_slices(
     let mut sub = r.read_sub_reader()?;
     r.finish()?;
     let allow_grease = is_grease_allowed_site(site);
+    let check_declared = matches!(site, ExtensionSite::LeafNode | ExtensionSite::GroupContext);
     let mut prev: Option<u16> = None;
     let mut count = 0usize;
     let mut app_components = None;
     let mut safe_aad = None;
+    let mut cids = Vec::new();
     while !sub.is_empty() {
         count += 1;
         if count > MAX_EXTENSIONS {
@@ -517,10 +520,24 @@ fn scan_dictionary_builtin_slices(
             return Err(Error::InvalidExtension);
         }
         prev = Some(cid);
+        validate_component_payload(cid, data, site)?;
         if cid == COMP_APP_COMPONENTS {
             app_components = Some(data);
         } else if cid == COMP_SAFE_AAD {
             safe_aad = Some(data);
+        } else if check_declared {
+            cids.push(cid);
+        }
+    }
+    if check_declared && !cids.is_empty() {
+        let declared = app_components
+            .map(|b| decode_component_list(b, allow_grease))
+            .transpose()?
+            .unwrap_or_default();
+        for cid in cids {
+            if !declared.contains(&cid) {
+                return Err(Error::MissingRequiredComponent(cid));
+            }
         }
     }
     Ok(DictBuiltins {
@@ -829,26 +846,45 @@ pub fn apply_app_data_updates_with_processor(
             None => BTreeMap::new(),
         };
 
-    // Group updates by component_id in O(U log U) while preserving Commit order within each ID.
-    let mut grouped: BTreeMap<u16, Vec<&AppDataUpdateOp>> = BTreeMap::new();
+    // Group updates by component_id in O(U log U), preserving Commit first-appearance order
+    // across components and exact Commit order within each component.
+    let mut id_to_slot: BTreeMap<u16, usize> = BTreeMap::new();
+    let mut grouped: Vec<(u16, Vec<&AppDataUpdateOp>)> = Vec::new();
     for (cid, op) in updates {
         reject_zero_or_component_grease(*cid)?;
-        grouped.entry(*cid).or_default().push(op);
+        if let Some(&slot) = id_to_slot.get(cid) {
+            grouped[slot].1.push(op);
+        } else {
+            id_to_slot.insert(*cid, grouped.len());
+            grouped.push((*cid, vec![op]));
+        }
     }
 
-    for (cid, ops) in grouped {
-        // Draft-11 §4.7 mandatory conflict & presence rules apply unconditionally (even with a
-        // custom `AppComponentProcessor`): Remove conflicts with any other op on the same
-        // component_id, and removing an absent component is always rejected.
+    // Validate mandatory §4.7 remove conflict/presence rules and exact projected final cardinality
+    // upfront so valid 256-entry swaps succeed regardless of component ID order while oversized
+    // distinct-ID batches fail immediately before running callbacks or payload validation.
+    let mut will_remove = 0usize;
+    let mut will_insert = 0usize;
+    for (cid, ops) in &grouped {
         let has_remove = ops.iter().any(|op| matches!(op, AppDataUpdateOp::Remove));
         if has_remove {
             if ops.len() != 1 {
                 return Err(Error::ConflictingProposals);
             }
-            if !dict.contains_key(&cid) {
+            if !dict.contains_key(cid) {
                 return Err(Error::InvalidProposal);
             }
+            will_remove += 1;
+        } else if !dict.contains_key(cid) {
+            will_insert += 1;
         }
+    }
+    if dict.len() - will_remove + will_insert > MAX_EXTENSIONS {
+        return Err(Error::LimitExceeded);
+    }
+
+    for (cid, ops) in grouped {
+        let has_remove = ops.iter().any(|op| matches!(op, AppDataUpdateOp::Remove));
 
         // Built-in components 1..=5 always use standard draft-11 semantics; application
         // components (> 5) may delegate to the caller's AppComponentProcessor if supplied.
@@ -879,9 +915,6 @@ pub fn apply_app_data_updates_with_processor(
 
         match next_val {
             Some(data) => {
-                if !dict.contains_key(&cid) && dict.len() >= MAX_EXTENSIONS {
-                    return Err(Error::LimitExceeded);
-                }
                 dict.insert(cid, data);
             }
             None => {

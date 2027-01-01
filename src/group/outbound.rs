@@ -234,7 +234,7 @@ impl<P: CryptoProvider> Group<P> {
                 proposal
             },
         };
-        let item_bytes = self.queue.check_can_add_bytes(&item)?;
+        self.queue.check_can_add(&item)?;
         if update_sk.is_some() {
             self.queue.check_can_record_update_key(&prop_ref)?;
         }
@@ -242,7 +242,7 @@ impl<P: CryptoProvider> Group<P> {
         if let Some(plan) = send_plan {
             self.secret_tree.commit_send_key::<P>(plan)?;
         }
-        self.queue.push_checked_with_bytes(item, item_bytes);
+        self.queue.push_checked(item);
         if is_self_remove {
             self.queue.own_self_remove = Some((prop_ref.clone(), self.own_leaf));
         } else if let Some(sk) = update_sk {

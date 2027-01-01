@@ -559,7 +559,8 @@ pub(crate) fn select_and_apply_commit_proposals<P: CryptoProvider>(
 }
 
 /// Admit anti-monotonic proposals (`Add` or `PreSharedKey`) in exact left-to-right greedy order
-/// using divide-and-conquer batch probing (`O(B log P)` `apply` calls for `B` rejected items).
+/// using divide-and-conquer batch probing (`O(B log P)` `apply` calls for a few `B` rejections,
+/// bounded by at most `2P - 1` calls if every item is rejected, with `O(P)` total signature work).
 fn accept_monotonic_run<'a>(
     slice: &[&'a PendingProposal],
     kept: &mut Vec<&'a PendingProposal>,

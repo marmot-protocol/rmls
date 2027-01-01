@@ -1,15 +1,18 @@
 //! Targeted regression tests for verified findings from the 4-model adversarial audit
 //! (Tracks 1–4), running across both `RustCryptoProvider` and `LibcruxPqProvider`.
 
-use rand_core::{Rng, TryCryptoRng, TryRng};
+use std::cell::Cell;
+use std::marker::PhantomData;
+
+use rand_core::{CryptoRng, Rng, TryCryptoRng, TryRng};
 use rmls::codec::{DEFAULT_MAX_OPAQUE, Encode, Writer};
 use rmls::crypto::{CryptoProvider, RustCryptoProvider};
 #[cfg(feature = "libcrux-pq")]
 use rmls::crypto::LibcruxPqProvider;
 use rmls::extensions::{
     AppDataUpdateOp, COMP_APP_COMPONENTS, COMP_SAFE_AAD, ComponentData, ExtensionSite,
-    apply_app_data_updates, encode_component_list, encode_dictionary, safe_aad_enabled,
-    validate_extensions, validate_message_aad,
+    apply_app_data_updates, apply_app_data_updates_with_processor, encode_component_list,
+    encode_dictionary, safe_aad_enabled, validate_extensions, validate_message_aad,
 };
 use rmls::group::{
     ExternalCommitOptions, Group, GroupConfig, ProcessMessageOptions, ProcessedMessage,
@@ -20,8 +23,96 @@ use rmls::tree::RatchetTree;
 use rmls::types::{
     Capabilities, CipherSuite, Credential, Error, Extension, Lifetime, MAX_EXTENSIONS, MAX_PSKS,
     Node, ParentNode, PreSharedKeyId, ProtocolVersion, Psk, RequiredCapabilities,
-    ResumptionPskUsage, SecretBytes, Sender,
+    ResumptionPskUsage, SecretArray, SecretBytes, Sender,
 };
+
+thread_local! {
+    static VERIFY_RAW_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+struct CountingProvider<P: CryptoProvider>(PhantomData<P>);
+
+impl<P: CryptoProvider> CryptoProvider for CountingProvider<P> {
+    fn hash(suite: CipherSuite, data: &[u8]) -> Vec<u8> {
+        P::hash(suite, data)
+    }
+    fn hmac(suite: CipherSuite, key: &[u8], data: &[u8]) -> rmls::types::Result<Vec<u8>> {
+        P::hmac(suite, key, data)
+    }
+    fn hkdf_extract(suite: CipherSuite, salt: &[u8], ikm: &[u8]) -> SecretBytes {
+        P::hkdf_extract(suite, salt, ikm)
+    }
+    fn hkdf_expand(
+        suite: CipherSuite,
+        prk: &[u8],
+        info: &[u8],
+        out_len: usize,
+    ) -> rmls::types::Result<SecretBytes> {
+        P::hkdf_expand(suite, prk, info, out_len)
+    }
+    fn aead_seal(
+        suite: CipherSuite,
+        key: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> rmls::types::Result<Vec<u8>> {
+        P::aead_seal(suite, key, nonce, aad, plaintext)
+    }
+    fn aead_open(
+        suite: CipherSuite,
+        key: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+        ciphertext: &[u8],
+    ) -> rmls::types::Result<Vec<u8>> {
+        P::aead_open(suite, key, nonce, aad, ciphertext)
+    }
+    fn x25519_public(sk: &[u8; 32]) -> [u8; 32] {
+        P::x25519_public(sk)
+    }
+    fn x25519_dh(sk: &[u8; 32], pk: &[u8; 32]) -> rmls::types::Result<SecretArray<32>> {
+        P::x25519_dh(sk, pk)
+    }
+    fn mlkem768_pk_from_seed(seed64: &[u8; 64]) -> Vec<u8> {
+        P::mlkem768_pk_from_seed(seed64)
+    }
+    fn mlkem768_validate_pk(ek: &[u8]) -> rmls::types::Result<()> {
+        P::mlkem768_validate_pk(ek)
+    }
+    fn mlkem768_encaps(
+        ek: &[u8],
+        seed32: &[u8; 32],
+    ) -> rmls::types::Result<(Vec<u8>, SecretArray<32>)> {
+        P::mlkem768_encaps(ek, seed32)
+    }
+    fn mlkem768_decaps(seed64: &[u8; 64], ct: &[u8]) -> rmls::types::Result<SecretArray<32>> {
+        P::mlkem768_decaps(seed64, ct)
+    }
+    fn sig_public_key(suite: CipherSuite, seed32: &[u8; 32]) -> Vec<u8> {
+        P::sig_public_key(suite, seed32)
+    }
+    fn validate_sig_key(suite: CipherSuite, pk: &[u8]) -> rmls::types::Result<()> {
+        P::validate_sig_key(suite, pk)
+    }
+    fn sign_raw(
+        suite: CipherSuite,
+        seed32: &[u8; 32],
+        msg: &[u8],
+        rng: &mut impl CryptoRng,
+    ) -> rmls::types::Result<Vec<u8>> {
+        P::sign_raw(suite, seed32, msg, rng)
+    }
+    fn verify_raw(
+        suite: CipherSuite,
+        pk: &[u8],
+        msg: &[u8],
+        sig: &[u8],
+    ) -> rmls::types::Result<()> {
+        VERIFY_RAW_COUNT.with(|c| c.set(c.get() + 1));
+        P::verify_raw(suite, pk, msg, sig)
+    }
+}
 
 struct DetRng(u64);
 impl TryRng for DetRng {
@@ -549,6 +640,36 @@ fn run_v6_v9_large_dictionary_zero_copy<P: CryptoProvider>(suite: CipherSuite) {
         Some(Error::InvalidSafeAad)
     );
 
+    // Public `safe_aad_enabled` MUST still reject malformed component payloads & undeclared IDs!
+    let malformed_empty_safe_aad = vec![Extension {
+        extension_type: Extension::APP_DATA_DICTIONARY,
+        extension_data: encode_dictionary(&[ComponentData {
+            component_id: COMP_SAFE_AAD,
+            data: vec![], // invalid: missing varint length prefix for ComponentList
+        }])
+        .unwrap(),
+    }];
+    assert!(safe_aad_enabled(&malformed_empty_safe_aad).is_err());
+
+    let undeclared_comp_dict = vec![Extension {
+        extension_type: Extension::APP_DATA_DICTIONARY,
+        extension_data: encode_dictionary(&[
+            ComponentData {
+                component_id: COMP_SAFE_AAD,
+                data: encode_component_list(&[]).unwrap(),
+            },
+            ComponentData {
+                component_id: 0x1001, // undeclared: missing COMP_APP_COMPONENTS!
+                data: vec![1, 2, 3],
+            },
+        ])
+        .unwrap(),
+    }];
+    assert_eq!(
+        safe_aad_enabled(&undeclared_comp_dict).err(),
+        Some(Error::MissingRequiredComponent(0x1001))
+    );
+
     let (mut alice, mut bob, _, _) =
         make_pair::<P>(suite, &mut rng, leaf_dict, big_dict_gc.clone());
     // Send & process 64 messages cleanly without cloning 4 MiB dictionary per packet
@@ -563,41 +684,57 @@ fn run_v6_v9_large_dictionary_zero_copy<P: CryptoProvider>(suite: CipherSuite) {
     }
 }
 
-/// V7 (Track 3 F3): `select_and_apply_commit_proposals` greedy fallback skips poisoned GCE &
-/// expired/colliding Adds while preserving left-to-right Add precedence cleanly.
+/// V7 (Track 3 F3): `select_and_apply_commit_proposals` greedy fallback performs O(P) signature
+/// verifications (not O(P^2)), rejects corrupted inline signatures, and matches left-to-right
+/// greedy precedence across interleaved expired & colliding Adds.
 fn run_v7_select_fallback_correctness_and_speed<P: CryptoProvider>(suite: CipherSuite) {
     let mut rng = DetRng(0x4a07);
-    let (mut alice, mut bob, _, _) = make_pair::<P>(suite, &mut rng, vec![], vec![]);
+    let (mut alice, mut bob, _, _) =
+        make_pair::<CountingProvider<P>>(suite, &mut rng, vec![], vec![]);
 
-    // Queue 12 valid Adds + 1 expired Add + 1 duplicate-key Add + 1 poisoned GCE (unsupported req cap)
+    // Queue 16 valid Adds interleaved with 4 expired Adds (at positions 0, 5, 10, 15) plus
+    // 1 duplicate-key Add and 1 poisoned GCE (unsupported RequiredCapabilities).
     let mut valid_refs = Vec::new();
+    let mut expired_refs = Vec::new();
     let mut dup_kp_opt = None;
-    for i in 0u32..12 {
+    for i in 0u32..20 {
         let mut seed = [0u8; 32];
         rng.fill_bytes(&mut seed);
-        let (kp, _) = Group::<P>::create_key_package(
+        let is_expired = i % 5 == 0;
+        let lt = if is_expired {
+            Lifetime {
+                not_before: 100,
+                not_after: 400, // expired at now=500
+            }
+        } else {
+            default_lt()
+        };
+        let (kp, _) = Group::<CountingProvider<P>>::create_key_package(
             suite,
             Credential::Basic(format!("member-{i}").into_bytes()),
             &seed,
             full_caps(suite),
-            default_lt(),
+            lt,
             vec![],
             vec![],
             &mut rng,
         )
         .unwrap();
-        if i == 0 {
+        if i == 1 {
             dup_kp_opt = Some(kp.clone());
         }
         let (wire, pref) = bob
             .send_proposal(Proposal::Add(Box::new(kp)), vec![], false, &mut rng)
             .unwrap();
-        alice.process_message(&wire, Some(500), &|_| None).unwrap();
-        valid_refs.push(pref);
+        alice.process_message(&wire, None, &|_| None).unwrap();
+        if is_expired {
+            expired_refs.push(pref);
+        } else {
+            valid_refs.push(pref);
+        }
     }
 
-    // Queue a duplicate-key Add (same KP as member-0 with distinct AAD -> distinct ProposalRef
-    // even under deterministic Ed25519, colliding on key uniqueness after member-0 is admitted!).
+    // Queue a duplicate-key Add (same KP as member-1 with distinct AAD -> distinct ProposalRef).
     let (dup_wire, dup_ref) = bob
         .send_proposal(
             Proposal::Add(Box::new(dup_kp_opt.unwrap())),
@@ -607,29 +744,8 @@ fn run_v7_select_fallback_correctness_and_speed<P: CryptoProvider>(suite: Cipher
         )
         .unwrap();
     alice.process_message(&dup_wire, Some(500), &|_| None).unwrap();
-    let mut exp_seed = [0u8; 32];
-    rng.fill_bytes(&mut exp_seed);
-    let (exp_kp, _) = Group::<P>::create_key_package(
-        suite,
-        Credential::Basic(b"expired-member".to_vec()),
-        &exp_seed,
-        full_caps(suite),
-        Lifetime {
-            not_before: 100,
-            not_after: 400, // expired at now=500!
-        },
-        vec![],
-        vec![],
-        &mut rng,
-    )
-    .unwrap();
-    let (exp_wire, exp_ref) = bob
-        .send_proposal(Proposal::Add(Box::new(exp_kp)), vec![], false, &mut rng)
-        .unwrap();
-    // Process with now_secs = None so it enters the queue, then commit with now_secs = Some(500)!
-    alice.process_message(&exp_wire, None, &|_| None).unwrap();
 
-    // Poisoned GCE requiring unsupported extension 0xeeee
+    // Poisoned GCE requiring unsupported extension 0xeeee (forces greedy fallback).
     let bad_req = RequiredCapabilities {
         extension_types: vec![0xeeee],
         proposal_types: vec![],
@@ -648,13 +764,54 @@ fn run_v7_select_fallback_correctness_and_speed<P: CryptoProvider>(suite: Cipher
         .unwrap();
     alice.process_message(&gce_wire, Some(500), &|_| None).unwrap();
 
+    // Corrupted-signature inline Add entering fallback MUST fail with InvalidSignature!
+    let mut bad_seed = [0u8; 32];
+    rng.fill_bytes(&mut bad_seed);
+    let (mut bad_kp, _) = Group::<CountingProvider<P>>::create_key_package(
+        suite,
+        Credential::Basic(b"bad-sig".to_vec()),
+        &bad_seed,
+        full_caps(suite),
+        default_lt(),
+        vec![],
+        vec![],
+        &mut rng,
+    )
+    .unwrap();
+    bad_kp.signature[0] ^= 0xff;
+    assert_eq!(
+        alice
+            .create_commit(
+                vec![Proposal::Add(Box::new(bad_kp))],
+                true,
+                vec![],
+                false,
+                Some(500),
+                &|_| None,
+                &mut rng,
+            )
+            .err(),
+        Some(Error::InvalidSignature)
+    );
+
+    // Measure verify_raw calls during fallback commit over 20 Adds + 1 bad GCE:
+    // O(P^2) naive fallback would perform >= 16*17 = 272+ verifications; O(P) pre-verification
+    // performs at most 2 * 21 (fast path fails on GCE before Adds, then 1 pre-verify pass <= 44).
+    VERIFY_RAW_COUNT.with(|c| c.set(0));
     let st = alice
         .create_commit(vec![], true, vec![], false, Some(500), &|_| None, &mut rng)
-        .expect("fallback must skip bad GCE and expired Add while committing all 12 valid Adds");
-    assert_eq!(st.added_leaves.len(), 12);
+        .expect("fallback must skip bad GCE, expired Adds, and dup Add while committing 16 valid Adds");
+    let verifications = VERIFY_RAW_COUNT.with(|c| c.get());
+    assert!(
+        verifications <= 88,
+        "V7 regression: expected O(P) <= 88 verify_raw calls, got {verifications}"
+    );
+    assert_eq!(st.added_leaves.len(), 16);
     assert!(st.skipped_proposal_refs.contains(&gce_ref));
-    assert!(st.skipped_proposal_refs.contains(&exp_ref));
     assert!(st.skipped_proposal_refs.contains(&dup_ref));
+    for r in &expired_refs {
+        assert!(st.skipped_proposal_refs.contains(r));
+    }
     for r in &valid_refs {
         assert!(!st.skipped_proposal_refs.contains(r));
     }
@@ -841,8 +998,10 @@ fn run_v10_stack_budget_0x0020<P: CryptoProvider + Send + 'static>() {
     handle.join().expect("0x0020 full lifecycle must fit on 256 KiB stack");
 }
 
-/// V11 (Track 3 F7): `apply_app_data_updates` rejects > MAX_EXTENSIONS immediately, and
-/// `ProposalQueue` maintains exact cached `encoded_bytes` across add / drop_by_ref / clear / reset.
+/// V11 (Track 3 F7 + Round 1 review regressions): `apply_app_data_updates` rejects > MAX_EXTENSIONS
+/// immediately while allowing valid 256-entry swaps in both ID orders (Y < X and Y > X), preserves
+/// `AppComponentProcessor` first-appearance order, and `ProposalQueue` enforces `MAX_PENDING_BYTES`
+/// even after direct in-place mutation of `pub pending`.
 fn run_v11_app_updates_cap_and_queue_accounting() {
     // > MAX_EXTENSIONS distinct AppDataUpdate component IDs -> immediate LimitExceeded
     let updates: Vec<(u16, AppDataUpdateOp)> = (0..=(MAX_EXTENSIONS as u16))
@@ -853,31 +1012,114 @@ fn run_v11_app_updates_cap_and_queue_accounting() {
         Some(Error::LimitExceeded)
     );
 
-    // ProposalQueue cached byte accounting across add, drop_by_ref, clear_pending, reset
+    // Valid 256-entry dictionary swap in BOTH orders:
+    // Case A: Y < X (add 0x2000, remove 0x20ff) — would fail if checked mid-loop in ascending ID order!
+    // Case B: Y > X (remove 0x2001, add 0x2100).
+    let mut declared_ids: Vec<u16> = (0x2001u16..=0x20ffu16).collect(); // 255 existing components
+    declared_ids.insert(0, 0x2000); // Y < X pre-declared in app_components
+    let mut full_entries = vec![ComponentData {
+        component_id: COMP_APP_COMPONENTS,
+        data: encode_component_list(&declared_ids).unwrap(),
+    }];
+    for cid in 0x2001u16..=0x20ffu16 {
+        full_entries.push(ComponentData {
+            component_id: cid,
+            data: vec![1],
+        });
+    }
+    assert_eq!(full_entries.len(), MAX_EXTENSIONS); // 1 + 255 = 256
+    let full_gc_a = vec![Extension {
+        extension_type: Extension::APP_DATA_DICTIONARY,
+        extension_data: encode_dictionary(&full_entries).unwrap(),
+    }];
+    // Swap Y=0x2000 < X=0x20ff -> resulting len is still 256 -> MUST succeed!
+    let swapped_a = apply_app_data_updates(
+        &full_gc_a,
+        &[
+            (0x2000, AppDataUpdateOp::Update(vec![9])),
+            (0x20ff, AppDataUpdateOp::Remove),
+        ],
+    )
+    .expect("256-entry swap with Y < X must succeed");
+    assert_eq!(swapped_a.len(), 1);
+
+    // Swap Y=0x2100 > X=0x2001 -> resulting len is still 256 -> MUST succeed!
+    let mut declared_ids_b: Vec<u16> = (0x2001u16..=0x20ffu16).collect();
+    declared_ids_b.push(0x2100);
+    full_entries[0].data = encode_component_list(&declared_ids_b).unwrap();
+    let full_gc_b = vec![Extension {
+        extension_type: Extension::APP_DATA_DICTIONARY,
+        extension_data: encode_dictionary(&full_entries).unwrap(),
+    }];
+    let swapped_b = apply_app_data_updates(
+        &full_gc_b,
+        &[
+            (0x2001, AppDataUpdateOp::Remove),
+            (0x2100, AppDataUpdateOp::Update(vec![8])),
+        ],
+    )
+    .expect("256-entry swap with Y > X must succeed");
+    assert_eq!(swapped_b.len(), 1);
+
+    // Preserve first-appearance callback order in AppComponentProcessor (0x3002 before 0x3001)
+    let order_gc = vec![Extension {
+        extension_type: Extension::APP_DATA_DICTIONARY,
+        extension_data: encode_dictionary(&[ComponentData {
+            component_id: COMP_APP_COMPONENTS,
+            data: encode_component_list(&[0x3001, 0x3002]).unwrap(),
+        }])
+        .unwrap(),
+    }];
+    let seen_order = std::cell::RefCell::new(Vec::new());
+    let proc_cb = |cid: u16, _cur: Option<&[u8]>, ops: &[&AppDataUpdateOp]| {
+        seen_order.borrow_mut().push(cid);
+        match ops.last() {
+            Some(AppDataUpdateOp::Update(d)) => Ok(Some(d.clone())),
+            _ => Ok(None),
+        }
+    };
+    apply_app_data_updates_with_processor(
+        &order_gc,
+        &[
+            (0x3002, AppDataUpdateOp::Update(vec![2])),
+            (0x3001, AppDataUpdateOp::Update(vec![1])),
+        ],
+        Some(&proc_cb),
+    )
+    .unwrap();
+    assert_eq!(*seen_order.borrow(), vec![0x3002, 0x3001]);
+
+    // ProposalQueue byte accounting across add, drop_by_ref, clear_pending, and direct in-place
+    // replacement of `pub pending[0]` without changing `pending.len()`!
     let mut q = ProposalQueue::new();
     let chunk_size = 5 * 1024 * 1024; // 5 MiB each: 4 fit (20 MiB <= 24 MiB), 5th exceeds 24 MiB!
-    let make_item = |id: u8| PendingProposal {
+    let make_item = |id: u8, size: usize| PendingProposal {
         reference: vec![id; 32],
         sender: Sender::Member(id as u32),
         proposal: Proposal::AppEphemeral {
             component_id: 0x1001,
-            data: vec![id; chunk_size],
+            data: vec![id; size],
         },
     };
     for id in 0..4u8 {
-        q.add(make_item(id)).unwrap();
+        q.add(make_item(id, chunk_size)).unwrap();
     }
-    assert_eq!(q.add(make_item(4)).err(), Some(Error::LimitExceeded));
+    assert_eq!(q.add(make_item(4, chunk_size)).err(), Some(Error::LimitExceeded));
 
     // Drop one item -> 15 MiB -> adding a 5 MiB item succeeds again!
     assert!(q.drop_by_ref(&[1u8; 32]));
-    q.add(make_item(4)).unwrap();
-    assert_eq!(q.add(make_item(5)).err(), Some(Error::LimitExceeded));
+    q.add(make_item(4, chunk_size)).unwrap();
+    assert_eq!(q.add(make_item(5, chunk_size)).err(), Some(Error::LimitExceeded));
 
-    // Clear frees all bytes
+    // Direct in-place replacement of pub `pending[0]` with a 20 MiB item (queue len stays 1):
+    // subsequent `add` of a 5 MiB item MUST detect 25 MiB > MAX_PENDING_BYTES!
     q.clear_pending();
-    assert!(q.is_empty());
-    q.add(make_item(5)).unwrap();
+    q.add(make_item(10, 1024)).unwrap();
+    q.pending[0] = make_item(10, 20 * 1024 * 1024);
+    assert_eq!(
+        q.add(make_item(11, chunk_size)).err(),
+        Some(Error::LimitExceeded)
+    );
     assert!(MAX_PENDING_BYTES >= 4 * chunk_size);
 }
 
