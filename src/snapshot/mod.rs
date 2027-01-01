@@ -237,6 +237,28 @@ pub(crate) fn decode_active_epoch_secrets_for_kani(
     secrets::decode_active_epoch_secrets(suite, bytes)
 }
 
+#[cfg(kani)]
+pub(crate) fn parse_snapshot_header_for_kani<'a>(
+    payload: &'a [u8],
+    expected_group_id: Option<&[u8]>,
+    min_revision: u64,
+) -> Result<(CipherSuite, &'a [u8], u64, u64, &'a [u8])> {
+    let hdr = decode::parse_snapshot_header(payload, expected_group_id, min_revision)?;
+    Ok((hdr.suite, hdr.group_id, hdr.epoch, hdr.revision, hdr.tlv_bytes))
+}
+
+#[cfg(kani)]
+pub(crate) fn parse_snapshot_tlv_frame_for_kani(tlv_bytes: &[u8]) -> Result<Vec<(u16, &[u8])>> {
+    decode::parse_snapshot_tlv_frame(tlv_bytes)
+}
+
+#[cfg(kani)]
+pub(crate) fn parse_snapshot_meta_for_kani(
+    val: &[u8],
+) -> Result<(u32, bool, bool, bool, RatchetLimits, usize)> {
+    decode::parse_snapshot_meta(val)
+}
+
 /// Encode `SnapshotData` into Snapshot v2 `SecretBytes` with empty external AAD.
 ///
 /// # Security

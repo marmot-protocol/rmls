@@ -1,0 +1,47 @@
+# Reusable cargo-mutants configuration for rmls security-critical modules.
+# Output goes under target/ (gitignored) so local campaigns never dirty the tree.
+
+output = "target/mutants"
+profile = "release"
+minimum_test_timeout = 30
+
+examine_globs = [
+    "src/commit/**",
+    "src/proposals.rs",
+    "src/group/incoming.rs",
+    "src/tree/**",
+    "src/extensions.rs",
+    "src/secret_tree.rs",
+]
+
+exclude_globs = [
+    "src/kani_proofs.rs",
+]
+
+# Restrict both build (`cargo test --no-run`) and test phases to the fast targeted suites
+# so each mutant skips recompiling slow scale/fuzz/vector harnesses.
+additional_cargo_args = [
+    "--lib",
+    "--test",
+    "audit_regressions",
+    "--test",
+    "audit_7model_regressions",
+    "--test",
+    "pq_vectors",
+    "--test",
+    "mutation_regressions",
+]
+
+# Triaged surviving mutants from the pre-rebase 875-mutant campaign (712 killed / 51 missed = 93.3%):
+# Equivalent / defense-in-depth survivors (by function name):
+# - src/commit/welcome.rs: validate_joiner_key_package / process_welcome (> 5 vs >= 5: ext 5 already rejected at KeyPackage site; exact_gs_len capacity hint & debug_assert_eq! elided in release)
+# - src/extensions.rs: apply_app_data_updates_with_processor (defensive checks on built-in components 1 & 2)
+# - src/secret_tree.rs: derive_node / plan_forward_receive / validate_secret_tree_params (equivalent child < parent, max_skipped > 0 vs >= 0, len > max vs >=)
+# - src/tree/mod.rs: CachedHash::fmt (Debug), truncate_to_empty_single (1-leaf guard), resolve_rec (redundant >= guard now enforced in RatchetTree::decode), merge_update_path (pre-merge check overlapped by check_unique_keys)
+# - src/tree/codec.rs: RatchetTree::decode (secondary guards after len.is_power_of_two() / MAX_TREE_NODES=8191; wire unmerged_leaves checks added in 0aa1244)
+# - src/tree/hash.rs: fill_hash_cache / subtree_hash / subtree_hash_sorted (semantically equivalent cache-hit vs recompute paths)
+# - src/tree/validate.rs: validate_structure_for_suite / check_unique_keys / validate_parent_node (defense-in-depth invariants already enforced in RatchetTree::decode & ParentNode::decode)
+# Deferred / low-value boundary survivors (not equivalent, intentionally left uncovered to keep test suite fast):
+# - src/proposals.rs: ProposalQueue::insert (> vs >= on 24 MiB MAX_PENDING_BYTES exact-byte boundary)
+# - src/tree/validate.rs: validate_parent_node (non-root empty parent_hash fallback boundary)
+

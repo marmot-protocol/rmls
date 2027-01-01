@@ -170,6 +170,13 @@ impl Drop for SecretBytes {
 
 impl zeroize::ZeroizeOnDrop for SecretBytes {}
 
+impl subtle::ConstantTimeEq for SecretBytes {
+    #[inline]
+    fn ct_eq(&self, other: &Self) -> subtle::Choice {
+        self.inner.as_slice().ct_eq(other.inner.as_slice())
+    }
+}
+
 impl AsRef<[u8]> for SecretBytes {
     #[inline]
     fn as_ref(&self) -> &[u8] {
@@ -242,6 +249,13 @@ impl<const N: usize> Drop for SecretArray<N> {
 }
 
 impl<const N: usize> zeroize::ZeroizeOnDrop for SecretArray<N> {}
+
+impl<const N: usize> subtle::ConstantTimeEq for SecretArray<N> {
+    #[inline]
+    fn ct_eq(&self, other: &Self) -> subtle::Choice {
+        self.inner.as_slice().ct_eq(other.inner.as_slice())
+    }
+}
 
 impl<const N: usize> fmt::Debug for SecretArray<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

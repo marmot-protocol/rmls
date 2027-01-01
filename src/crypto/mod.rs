@@ -66,6 +66,16 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
+/// Constant-time check that every byte in `bytes` is `0x00` (branchless OR-fold + `subtle`).
+#[inline]
+pub fn ct_is_zero(bytes: &[u8]) -> bool {
+    let mut acc = 0u8;
+    for &b in bytes {
+        acc |= b;
+    }
+    bool::from(acc.ct_eq(&0u8))
+}
+
 /// Validate an X25519 public key rejects known small-order points.
 pub fn validate_x25519_pk(pk: &[u8; 32]) -> Result<()> {
     let mut masked = *pk;

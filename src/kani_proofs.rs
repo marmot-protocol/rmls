@@ -3,14 +3,22 @@
 
 use rand_core::CryptoRng;
 
-use crate::codec::{Decode, MAX_VARINT, Reader, Writer};
+use crate::codec::{Decode, MAX_VARINT, Reader, Writer, opaque_wire_len, varint_len};
 use crate::crypto::CryptoProvider;
 use crate::extensions::{
     MessageRange, reject_zero_or_component_grease, reject_zero_or_grease, validate_media_type_name,
 };
 use crate::framing::{PrivateMessage, SenderData, peek_wire_header};
-use crate::secret_tree::{SecretTree, apply_reuse_guard};
-use crate::snapshot::{decode_active_epoch_secrets_for_kani, verify_snapshot_mac_for_kani};
+use crate::secret_tree::{
+    RatchetLimits, SecretTree, apply_reuse_guard, plan_forward_receive, validate_receive_sender,
+    validate_secret_tree_params, validate_send_generation,
+};
+use crate::snapshot::{
+    MAX_FORWARD_GAP_LIMIT, MAX_PAST_EPOCHS_LIMIT, MAX_SKIPPED_KEYS_LIMIT, SNAPSHOT_MAGIC,
+    SNAPSHOT_VERSION, TLV_CRITICAL_BIT, decode_active_epoch_secrets_for_kani,
+    parse_snapshot_header_for_kani, parse_snapshot_meta_for_kani,
+    parse_snapshot_tlv_frame_for_kani, verify_snapshot_mac_for_kani,
+};
 use crate::tree_math;
 use crate::types::{CipherSuite, Error, Result, SecretArray, SecretBytes};
 
@@ -476,3 +484,280 @@ fn kani_extensions_media_type_name_no_panic() {
         assert!(slice.contains(&b'/'));
     }
 }
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn kani_codec_opaque_and_vec_bounds_no_panic() {
+    let buf: [u8; 8] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 8);
+    let slice = &buf[..len];
+    let mode: u8 = kani::any();
+    kani::assume(mode <= 3);
+    match mode {
+        0 => {
+            // Bounded opaque slice: never panics, enforces max_len and cursor bounds
+            let max_len: usize = kani::any();
+            let mut r = Reader::new(slice);
+            if let Ok(s) = r.read_opaque_slice_bounded(max_len) {
+                assert!(s.len() <= max_len);
+                assert!(s.len() <= len);
+                assert!(r.pos() <= len);
+            }
+        }
+        1 => {
+            // Option tag validation: tags >= 2 MUST return InvalidOptionTag
+            let mut r = Reader::new(slice);
+            let res = r.read_option(|sr| sr.read_u8());
+            if len > 0 && buf[0] >= 2 {
+                assert_eq!(res, Err(Error::InvalidOptionTag));
+            }
+        }
+        2 => {
+            // u16_vec & u32_vec decode bounds: never panic, enforce max_items & exact alignment
+            let max_items: usize = kani::any();
+            kani::assume(max_items <= 4);
+            let mut r16 = Reader::new(slice);
+            if let Ok(v) = r16.read_u16_vec(max_items) {
+                let mut r16_len = Reader::new(slice);
+                let byte_len = r16_len.read_varint().unwrap() as usize;
+                assert_eq!(byte_len % 2, 0);
+                assert_eq!(byte_len, v.len() * 2);
+                assert_eq!(r16.pos(), r16_len.pos() + byte_len);
+                assert!(v.len() <= max_items);
+            }
+            let mut r32 = Reader::new(slice);
+            if let Ok(v) = r32.read_u32_vec(max_items) {
+                let mut r32_len = Reader::new(slice);
+                let byte_len = r32_len.read_varint().unwrap() as usize;
+                assert_eq!(byte_len % 4, 0);
+                assert_eq!(byte_len, v.len() * 4);
+                assert_eq!(r32.pos(), r32_len.pos() + byte_len);
+                assert!(v.len() <= max_items);
+            }
+        }
+        _ => {
+            // Bounded vector decode: never panics and enforces max_items
+            let max_items: usize = kani::any();
+            kani::assume(max_items <= 4);
+            let mut r = Reader::new(slice);
+            if let Ok(v) = r.read_vec_bounded(max_items, |sr| sr.read_u8()) {
+                assert!(v.len() <= max_items);
+                assert!(v.len() <= len);
+            }
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(18)]
+fn kani_codec_varint_and_counting_writer_parity() {
+    let v: u32 = kani::any();
+    kani::assume(v <= MAX_VARINT);
+    let mut w = Writer::new();
+    let mut cw = Writer::counting();
+    w.write_varint(v as usize).unwrap();
+    cw.write_varint(v as usize).unwrap();
+    assert_eq!(w.len(), varint_len(v as usize));
+    assert_eq!(cw.len(), varint_len(v as usize));
+
+    let n: usize = kani::any();
+    kani::assume(n <= 16);
+    let payload = [0xABu8; 16];
+    let mut ow = Writer::new();
+    ow.write_opaque(&payload[..n]).unwrap();
+    assert_eq!(ow.len(), opaque_wire_len(n));
+}
+
+#[kani::proof]
+fn kani_tree_math_leaf_and_subtree_range_all_u32_no_panic() {
+    let x: u32 = kani::any();
+    let n: u32 = kani::any();
+    let _ = tree_math::leaf_to_node(x);
+    let _ = tree_math::node_to_leaf(x);
+    if let Ok((lo, hi)) = tree_math::subtree_leaf_range(x, n) {
+        assert!(lo <= hi);
+        assert!(hi < n);
+        assert_eq!(tree_math::leaf_in_subtree(lo, x), Ok(true));
+        assert_eq!(tree_math::leaf_in_subtree(hi, x), Ok(true));
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_tree_math_direct_path_invariants() {
+    // Covers power-of-two (1, 2, 4) and non-power-of-two (3) left-balanced trees
+    let n: u32 = match kani::any::<u8>() & 3 {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        _ => 4,
+    };
+    let w = tree_math::node_width(n).unwrap();
+    let x: u32 = kani::any();
+    kani::assume(x < w);
+    let r = tree_math::root(n).unwrap();
+
+    let dp = tree_math::direct_path(x, n).unwrap();
+    if x == r {
+        assert!(dp.is_empty());
+    } else {
+        assert_eq!(dp.last().copied(), Some(r));
+        assert!(dp[0] < w);
+        assert_eq!(tree_math::parent(x, n), Ok(dp[0]));
+    }
+}
+
+#[kani::proof]
+fn kani_secret_tree_receive_bounds_and_own_ratchet_rejection() {
+    // Full-u32 / full-usize proof over ALL possible sender_leaf, own_leaf, current_generation,
+    // generation, and RatchetLimits values (no artificial small-gap bound needed!).
+    let n_leaves: u32 = kani::any();
+    let sender_leaf: u32 = kani::any();
+    let own_leaf: Option<u32> = if kani::any() { Some(kani::any()) } else { None };
+    let sender_res = validate_receive_sender(n_leaves, sender_leaf, own_leaf);
+    if sender_leaf >= n_leaves {
+        assert_eq!(sender_res, Err(Error::NodeOutOfBounds));
+    } else if own_leaf == Some(sender_leaf) {
+        assert_eq!(sender_res, Err(Error::OwnRatchetSkippedSlotForbidden));
+    } else {
+        assert_eq!(sender_res, Ok(()));
+    }
+
+    let current_gen: u32 = kani::any();
+    let generation: u32 = kani::any();
+    let is_handshake: bool = kani::any();
+    let limits = RatchetLimits {
+        max_forward_app: kani::any(),
+        max_forward_handshake: kani::any(),
+        max_skipped_keys: kani::any(),
+    };
+    let max_gap = if is_handshake {
+        limits.max_forward_handshake
+    } else {
+        limits.max_forward_app
+    };
+    let plan_res = plan_forward_receive(current_gen, generation, is_handshake, limits);
+    if generation < current_gen {
+        assert_eq!(plan_res, Err(Error::GenerationAlreadyConsumed));
+    } else if generation - current_gen > max_gap || generation == u32::MAX {
+        assert_eq!(plan_res, Err(Error::GenerationOutOfRange));
+    } else {
+        let (next_gen, retain_from) = plan_res.expect("valid forward generation must succeed");
+        assert_eq!(next_gen, generation + 1);
+        assert!(retain_from <= generation);
+        let expected_retained = u64::from(generation).min(limits.max_skipped_keys as u64);
+        assert_eq!(u64::from(generation - retain_from), expected_retained);
+    }
+}
+
+#[kani::proof]
+fn kani_secret_tree_send_and_init_bounds_no_panic() {
+    // Full-u32 / full-usize proof over SecretTree init & outbound send generation bounds
+    let suite = if kani::any() {
+        CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519
+    } else {
+        CipherSuite::Mls128XwingChacha20Poly1305Sha384MlDsa44
+    };
+    let n_leaves: u32 = kani::any();
+    let sec_len: usize = kani::any();
+    let init_res = validate_secret_tree_params(suite, n_leaves, sec_len);
+    if n_leaves == 0 || n_leaves > tree_math::MAX_LEAVES {
+        assert_eq!(init_res, Err(Error::InvalidTreeSize));
+    } else if sec_len != suite.hash_len() {
+        assert_eq!(init_res, Err(Error::InvalidKeyLength));
+    } else {
+        let (width, root) = init_res.expect("valid SecretTree params must succeed");
+        assert_eq!(width, (2 * n_leaves - 1) as usize);
+        assert!(root < width);
+    }
+
+    let own_leaf: u32 = kani::any();
+    let generation: u32 = kani::any();
+    let send_res = validate_send_generation(n_leaves, own_leaf, generation);
+    if own_leaf >= n_leaves {
+        assert_eq!(send_res, Err(Error::NodeOutOfBounds));
+    } else if generation == u32::MAX {
+        assert_eq!(send_res, Err(Error::GenerationOutOfRange));
+    } else {
+        assert_eq!(send_res, Ok(generation + 1));
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn kani_snapshot_header_and_meta_bounds_no_panic() {
+    if kani::any() {
+        // Untrusted snapshot header framing: magic, version, group_id, rollback floor
+        let hdr_buf: [u8; 32] = kani::any();
+        let hdr_len: usize = kani::any();
+        kani::assume(hdr_len <= 32);
+        let min_rev: u64 = kani::any();
+        let exp_gid = [0x42u8; 2];
+        let check_gid: bool = kani::any();
+        let exp = if check_gid { Some(&exp_gid[..]) } else { None };
+        if let Ok((_suite, gid, _epoch, rev, tlv_bytes)) =
+            parse_snapshot_header_for_kani(&hdr_buf[..hdr_len], exp, min_rev)
+        {
+            assert!(&hdr_buf[..4] == SNAPSHOT_MAGIC);
+            assert_eq!(u16::from_be_bytes([hdr_buf[4], hdr_buf[5]]), SNAPSHOT_VERSION);
+            assert!(!gid.is_empty());
+            assert!(rev >= min_rev);
+            if check_gid {
+                assert_eq!(gid, &exp_gid[..]);
+            }
+            assert!(tlv_bytes.len() <= hdr_len);
+        }
+    } else {
+        // Untrusted TAG_META payload: flags mask & ratchet/past-epoch limit caps
+        let meta_buf: [u8; 22] = kani::any();
+        let meta_len: usize = kani::any();
+        kani::assume(meta_len <= 22);
+        if let Ok((leaf, susp, evict, nmp, limits, max_past)) =
+            parse_snapshot_meta_for_kani(&meta_buf[..meta_len])
+        {
+            assert_eq!(meta_len, 21);
+            assert_eq!(leaf, u32::from_be_bytes([meta_buf[0], meta_buf[1], meta_buf[2], meta_buf[3]]));
+            assert_eq!(meta_buf[4] & !0x07, 0);
+            assert_eq!(susp, (meta_buf[4] & 0x01) != 0);
+            assert_eq!(evict, (meta_buf[4] & 0x02) != 0);
+            assert_eq!(nmp, (meta_buf[4] & 0x04) != 0);
+            assert!(limits.max_skipped_keys <= MAX_SKIPPED_KEYS_LIMIT);
+            assert!(limits.max_forward_app <= MAX_FORWARD_GAP_LIMIT);
+            assert!(limits.max_forward_handshake <= MAX_FORWARD_GAP_LIMIT);
+            assert!(max_past <= MAX_PAST_EPOCHS_LIMIT);
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_snapshot_tlv_frame_bounds_no_panic() {
+    let tlv_buf: [u8; 10] = kani::any();
+    let tlv_len: usize = kani::any();
+    kani::assume(tlv_len <= 10);
+    if let Ok(entries) = parse_snapshot_tlv_frame_for_kani(&tlv_buf[..tlv_len]) {
+        let mut seen_opt = false;
+        let mut prev_crit: Option<u16> = None;
+        let mut prev_opt: Option<u16> = None;
+        for (tag, val) in entries {
+            assert!(val.len() <= tlv_len);
+            if (tag & TLV_CRITICAL_BIT) != 0 {
+                assert!(!seen_opt);
+                if let Some(p) = prev_crit {
+                    assert!(tag > p);
+                }
+                prev_crit = Some(tag);
+            } else {
+                assert_ne!(tag, 0);
+                seen_opt = true;
+                if let Some(p) = prev_opt {
+                    assert!(tag > p);
+                }
+                prev_opt = Some(tag);
+            }
+        }
+    }
+}
+
+

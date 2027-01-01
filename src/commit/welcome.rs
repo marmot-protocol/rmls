@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use rand_core::CryptoRng;
+use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};
 
 use crate::codec::{Decode, Encode, Reader, SecretWriter, Writer};
 use crate::crypto::{
@@ -386,10 +387,21 @@ pub fn process_welcome<P: CryptoProvider>(
         return Err(Error::CipherSuiteMismatch);
     }
     let kp_ref = make_key_package_ref::<P>(suite, &kp.to_bytes()?)?;
-    let enc_entry = welcome
-        .secrets
-        .iter()
-        .find(|s| ct_eq(&s.new_member, &kp_ref))
+    // Full-scan constant-time recipient lookup (first-match semantics without early return).
+    let mut found = Choice::from(0u8);
+    let mut matched_idx = 0u64;
+    for (idx, s) in welcome.secrets.iter().enumerate() {
+        let eq = s.new_member.as_slice().ct_eq(kp_ref.as_slice());
+        let take = eq & !found;
+        matched_idx.conditional_assign(&(idx as u64), take);
+        found |= take;
+    }
+    if !bool::from(found) {
+        return Err(Error::NoMatchingEncryptedSecrets);
+    }
+    let enc_entry = usize::try_from(matched_idx)
+        .ok()
+        .and_then(|i| welcome.secrets.get(i))
         .ok_or(Error::NoMatchingEncryptedSecrets)?;
 
     let gs_bytes = hpke::decrypt_with_label::<P>(

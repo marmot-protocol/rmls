@@ -5,7 +5,7 @@ use zeroize::Zeroize as _;
 
 use crate::codec::{Decode, Encode, Reader, SecretWriter, Writer};
 use crate::crypto::{
-    CryptoProvider, ExpandedSigKey, ct_eq, sign_with_label, sign_with_label_cached,
+    CryptoProvider, ExpandedSigKey, ct_is_zero, sign_with_label, sign_with_label_cached,
     verify_with_label,
 };
 use crate::key_schedule::{compute_membership_tag, verify_membership_tag};
@@ -462,11 +462,7 @@ pub fn unprotect_private_message_peek_fast<'a, P: CryptoProvider>(
             return Err(e);
         }
     };
-    let mut pad_acc = 0u8;
-    for &b in r.rest() {
-        pad_acc |= b;
-    }
-    if !ct_eq(&[pad_acc], &[0u8]) {
+    if !ct_is_zero(r.rest()) {
         if let FramedContentBody::Application(ref mut app) = body {
             app.zeroize();
         }
