@@ -514,18 +514,26 @@ fn kani_codec_opaque_and_vec_bounds_no_panic() {
             }
         }
         2 => {
-            // u16_vec & u32_vec decode bounds: never panic, enforce max_items & alignment
+            // u16_vec & u32_vec decode bounds: never panic, enforce max_items & exact alignment
             let max_items: usize = kani::any();
             kani::assume(max_items <= 4);
             let mut r16 = Reader::new(slice);
             if let Ok(v) = r16.read_u16_vec(max_items) {
+                let mut r16_len = Reader::new(slice);
+                let byte_len = r16_len.read_varint().unwrap() as usize;
+                assert_eq!(byte_len % 2, 0);
+                assert_eq!(byte_len, v.len() * 2);
+                assert_eq!(r16.pos(), r16_len.pos() + byte_len);
                 assert!(v.len() <= max_items);
-                assert!(v.len() * 2 <= len);
             }
             let mut r32 = Reader::new(slice);
             if let Ok(v) = r32.read_u32_vec(max_items) {
+                let mut r32_len = Reader::new(slice);
+                let byte_len = r32_len.read_varint().unwrap() as usize;
+                assert_eq!(byte_len % 4, 0);
+                assert_eq!(byte_len, v.len() * 4);
+                assert_eq!(r32.pos(), r32_len.pos() + byte_len);
                 assert!(v.len() <= max_items);
-                assert!(v.len() * 4 <= len);
             }
         }
         _ => {
@@ -705,10 +713,15 @@ fn kani_snapshot_header_and_meta_bounds_no_panic() {
         let meta_buf: [u8; 22] = kani::any();
         let meta_len: usize = kani::any();
         kani::assume(meta_len <= 22);
-        if let Ok((_leaf, _susp, _evict, _nmp, limits, max_past)) =
+        if let Ok((leaf, susp, evict, nmp, limits, max_past)) =
             parse_snapshot_meta_for_kani(&meta_buf[..meta_len])
         {
             assert_eq!(meta_len, 21);
+            assert_eq!(leaf, u32::from_be_bytes([meta_buf[0], meta_buf[1], meta_buf[2], meta_buf[3]]));
+            assert_eq!(meta_buf[4] & !0x07, 0);
+            assert_eq!(susp, (meta_buf[4] & 0x01) != 0);
+            assert_eq!(evict, (meta_buf[4] & 0x02) != 0);
+            assert_eq!(nmp, (meta_buf[4] & 0x04) != 0);
             assert!(limits.max_skipped_keys <= MAX_SKIPPED_KEYS_LIMIT);
             assert!(limits.max_forward_app <= MAX_FORWARD_GAP_LIMIT);
             assert!(limits.max_forward_handshake <= MAX_FORWARD_GAP_LIMIT);

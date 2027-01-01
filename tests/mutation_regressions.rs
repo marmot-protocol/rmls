@@ -15,6 +15,8 @@ use rmls::commit::{
     validate_update_leaf,
 };
 use rmls::crypto::{CryptoProvider, RustCryptoProvider, ct_eq, ct_is_zero, sign_with_label};
+#[cfg(feature = "libcrux-pq")]
+use rmls::LibcruxPqProvider;
 use rmls::extensions::{
     AppDataUpdateOp, COMP_APP_ACK, COMP_APP_COMPONENTS, COMP_CONTENT_MEDIA_TYPES, COMP_SAFE_AAD,
     ComponentData, ExtensionSite, MessageRange, apply_app_data_updates,
@@ -242,7 +244,17 @@ fn make_four_members<P: CryptoProvider>(
 // ============================================================================
 
 #[test]
-fn constant_time_helpers_and_evicted_snapshot_zero_checks() {
+fn constant_time_helpers_and_evicted_snapshot_zero_checks_rustcrypto() {
+    run_constant_time_helpers_and_evicted_snapshot_zero_checks::<RustCryptoProvider>();
+}
+
+#[cfg(feature = "libcrux-pq")]
+#[test]
+fn constant_time_helpers_and_evicted_snapshot_zero_checks_libcrux_pq() {
+    run_constant_time_helpers_and_evicted_snapshot_zero_checks::<LibcruxPqProvider>();
+}
+
+fn run_constant_time_helpers_and_evicted_snapshot_zero_checks<P: CryptoProvider>() {
     assert!(ct_is_zero(&[]));
     assert!(ct_is_zero(&[0u8; 32]));
     for pos in 0..32 {
@@ -269,7 +281,7 @@ fn constant_time_helpers_and_evicted_snapshot_zero_checks() {
 
     // Verify evicted snapshot rejects non-zero sig_seed AND each non-zero ActiveEpochSecrets slot
     let mut rng = DetRng(101);
-    let (mut alice, mut bob) = make_pair::<RustCryptoProvider>(SUITE_25519, &mut rng);
+    let (mut alice, mut bob) = make_pair::<P>(SUITE_25519, &mut rng);
     let staged = alice
         .create_commit(vec![Proposal::Remove(1)], false, vec![], false, None, &|_| None, &mut rng)
         .unwrap();
@@ -286,14 +298,14 @@ fn constant_time_helpers_and_evicted_snapshot_zero_checks() {
 
     let mac_key = [0x33u8; 32];
     let snap = bob.snapshot(&mac_key).unwrap();
-    let base_data = decode_snapshot::<RustCryptoProvider>(snap.as_slice(), &mac_key, None, 0).unwrap();
+    let base_data = decode_snapshot::<P>(snap.as_slice(), &mac_key, None, 0).unwrap();
 
     // Non-zero sig_seed in evicted snapshot -> InvalidSnapshot
     let mut bad = base_data.clone();
     bad.sig_seed = SecretArray::new([0x01u8; 32]);
-    let bad_snap = encode_snapshot::<RustCryptoProvider>(&bad, &mac_key).unwrap();
+    let bad_snap = encode_snapshot::<P>(&bad, &mac_key).unwrap();
     assert_eq!(
-        decode_snapshot::<RustCryptoProvider>(bad_snap.as_slice(), &mac_key, None, 0).err(),
+        decode_snapshot::<P>(bad_snap.as_slice(), &mac_key, None, 0).err(),
         Some(Error::InvalidSnapshot)
     );
 
@@ -311,9 +323,9 @@ fn constant_time_helpers_and_evicted_snapshot_zero_checks() {
             6 => d.epoch_secrets.resumption_psk = nz,
             _ => d.epoch_secrets.init_secret = nz,
         }
-        let s = encode_snapshot::<RustCryptoProvider>(&d, &mac_key).unwrap();
+        let s = encode_snapshot::<P>(&d, &mac_key).unwrap();
         assert_eq!(
-            decode_snapshot::<RustCryptoProvider>(s.as_slice(), &mac_key, None, 0).err(),
+            decode_snapshot::<P>(s.as_slice(), &mac_key, None, 0).err(),
             Some(Error::InvalidSnapshot),
             "evicted secret slot {slot} must fail constant-time zero check"
         );
@@ -321,19 +333,27 @@ fn constant_time_helpers_and_evicted_snapshot_zero_checks() {
 }
 
 #[test]
-fn concurrent_group_shared_cached_sig_key_and_reads_tsan() {
+fn concurrent_group_shared_cached_sig_key_and_reads_tsan_rustcrypto() {
+    run_concurrent_group_shared_cached_sig_key_and_reads_tsan::<RustCryptoProvider>();
+}
+
+#[cfg(feature = "libcrux-pq")]
+#[test]
+fn concurrent_group_shared_cached_sig_key_and_reads_tsan_libcrux_pq() {
+    run_concurrent_group_shared_cached_sig_key_and_reads_tsan::<LibcruxPqProvider>();
+}
+
+fn run_concurrent_group_shared_cached_sig_key_and_reads_tsan<P: CryptoProvider>() {
     // Compile-time Send + Sync assertions for Group across providers
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<Group<RustCryptoProvider>>();
-    #[cfg(feature = "libcrux-pq")]
-    assert_send_sync::<Group<rmls::LibcruxPqProvider>>();
+    assert_send_sync::<Group<P>>();
 
     // Stress-test concurrent lazy initialization of Arc<OnceLock<ExpandedSigKey>> + concurrent reads
     // across both Ed25519 (0x0001) and ML-DSA-44 (0x0020) groups under ThreadSanitizer!
     // Use `bob` (joined via Welcome, never signed yet) so `cached_sig_key` starts uninitialized.
     for suite in [SUITE_25519, SUITE_PQ] {
         let mut rng = DetRng(0xCAFE_BABE ^ u64::from(suite.id()));
-        let (_alice, bob) = make_pair::<RustCryptoProvider>(suite, &mut rng);
+        let (_alice, bob) = make_pair::<P>(suite, &mut rng);
         let shared = Arc::new(bob);
         let threads = 6usize;
         let barrier = Arc::new(Barrier::new(threads));
@@ -358,7 +378,7 @@ fn concurrent_group_shared_cached_sig_key_and_reads_tsan() {
                 assert_eq!(exp.len(), 32);
                 let gi = g_arc.export_group_info(true, true, &mut trng).unwrap();
                 assert!(!gi.is_empty());
-                let th = g_arc.tree().tree_hash::<RustCryptoProvider>(suite).unwrap();
+                let th = g_arc.tree().tree_hash::<P>(suite).unwrap();
                 assert_eq!(th.as_slice(), g_arc.tree_hash());
             }));
         }
@@ -373,7 +393,17 @@ fn concurrent_group_shared_cached_sig_key_and_reads_tsan() {
 // ============================================================================
 
 #[test]
-fn secret_tree_mutation_regressions() {
+fn secret_tree_mutation_regressions_rustcrypto() {
+    run_secret_tree_mutation_regressions::<RustCryptoProvider>();
+}
+
+#[cfg(feature = "libcrux-pq")]
+#[test]
+fn secret_tree_mutation_regressions_libcrux_pq() {
+    run_secret_tree_mutation_regressions::<LibcruxPqProvider>();
+}
+
+fn run_secret_tree_mutation_regressions<P: CryptoProvider>() {
     // apply_reuse_guard exact XOR truth table on every byte 0..4 (kills |= and &= mutants!)
     let nonce = [0xFFu8, 0xFF, 0xFF, 0xFF, 1, 2, 3, 4, 5, 6, 7, 8];
     let guard = [0xFFu8, 0xFF, 0xFF, 0xFF];
@@ -430,7 +460,7 @@ fn secret_tree_mutation_regressions() {
         skipped: vec![],
     });
     assert_eq!(
-        half.ensure_leaf_ratchets::<RustCryptoProvider>(0),
+        half.ensure_leaf_ratchets::<P>(0),
         Err(Error::InvalidSnapshot)
     );
 
@@ -443,11 +473,11 @@ fn secret_tree_mutation_regressions() {
     )
     .unwrap();
     let (_, _, mut bad_plan) = send_st
-        .peek_send_key::<RustCryptoProvider>(0, ContentType::Application)
+        .peek_send_key::<P>(0, ContentType::Application)
         .unwrap();
     bad_plan.new_generation = 5;
     assert_eq!(
-        send_st.commit_send_key::<RustCryptoProvider>(bad_plan),
+        send_st.commit_send_key::<P>(bad_plan),
         Err(Error::GenerationAlreadyConsumed)
     );
 
@@ -460,33 +490,33 @@ fn secret_tree_mutation_regressions() {
     let mut st = SecretTree::new(SUITE_25519, SecretBytes::zeroed(32), 2, limits).unwrap();
     // gap == 4 > 3 -> GenerationOutOfRange
     assert_eq!(
-        st.peek_receive_key::<RustCryptoProvider>(1, Some(0), ContentType::Application, 4)
+        st.peek_receive_key::<P>(1, Some(0), ContentType::Application, 4)
             .err(),
         Some(Error::GenerationOutOfRange)
     );
     // gap == 3 == max_forward_app -> OK, retains ONLY tail 2 skipped keys (gens 1 & 2, NOT gen 0)
     let (_, plan3) = st
-        .peek_receive_key::<RustCryptoProvider>(1, Some(0), ContentType::Application, 3)
+        .peek_receive_key::<P>(1, Some(0), ContentType::Application, 3)
         .unwrap();
     assert_eq!(plan3.newly_skipped.len(), 2);
     assert_eq!(plan3.newly_skipped[0].0, 1);
     assert_eq!(plan3.newly_skipped[1].0, 2);
-    st.commit_receive_key::<RustCryptoProvider>(plan3).unwrap();
+    st.commit_receive_key::<P>(plan3).unwrap();
     assert_eq!(st.application[1].as_ref().unwrap().skipped.len(), 2);
 
     // Stale skipped plan (out-of-bounds idx OR wrong generation) -> GenerationAlreadyConsumed
     let (_, mut skip_plan) = st
-        .peek_receive_key::<RustCryptoProvider>(1, Some(0), ContentType::Application, 1)
+        .peek_receive_key::<P>(1, Some(0), ContentType::Application, 1)
         .unwrap();
     let mut oob_plan = skip_plan.clone();
     oob_plan.from_skipped_index = Some(2); // == len (kills < -> <=)
     assert_eq!(
-        st.commit_receive_key::<RustCryptoProvider>(oob_plan),
+        st.commit_receive_key::<P>(oob_plan),
         Err(Error::GenerationAlreadyConsumed)
     );
     skip_plan.generation = 99; // wrong gen at valid idx (kills && -> ||)
     assert_eq!(
-        st.commit_receive_key::<RustCryptoProvider>(skip_plan),
+        st.commit_receive_key::<P>(skip_plan),
         Err(Error::GenerationAlreadyConsumed)
     );
 
@@ -498,14 +528,14 @@ fn secret_tree_mutation_regressions() {
     };
     let mut st3 = SecretTree::new(SUITE_25519, SecretBytes::zeroed(32), 2, limits3).unwrap();
     let (_, p3) = st3
-        .peek_receive_key::<RustCryptoProvider>(1, Some(0), ContentType::Application, 3)
+        .peek_receive_key::<P>(1, Some(0), ContentType::Application, 3)
         .unwrap();
-    st3.commit_receive_key::<RustCryptoProvider>(p3).unwrap();
+    st3.commit_receive_key::<P>(p3).unwrap();
     assert_eq!(st3.application[1].as_ref().unwrap().skipped.len(), 3);
     let (_, p6) = st3
-        .peek_receive_key::<RustCryptoProvider>(1, Some(0), ContentType::Application, 6)
+        .peek_receive_key::<P>(1, Some(0), ContentType::Application, 6)
         .unwrap();
-    st3.commit_receive_key::<RustCryptoProvider>(p6).unwrap();
+    st3.commit_receive_key::<P>(p6).unwrap();
     let skipped = &st3.application[1].as_ref().unwrap().skipped;
     assert_eq!(skipped.len(), 3);
     assert_eq!(skipped[0].0, 2);
@@ -520,7 +550,7 @@ fn secret_tree_mutation_regressions() {
     };
     let st0 = SecretTree::new(SUITE_25519, SecretBytes::zeroed(32), 2, zero_skip_limits).unwrap();
     let (_, p2) = st0
-        .peek_receive_key::<RustCryptoProvider>(1, Some(0), ContentType::Application, 2)
+        .peek_receive_key::<P>(1, Some(0), ContentType::Application, 2)
         .unwrap();
     assert!(p2.newly_skipped.is_empty());
 
@@ -535,7 +565,7 @@ fn secret_tree_mutation_regressions() {
         let st_huge =
             SecretTree::new(SUITE_25519, SecretBytes::zeroed(32), 2, huge_skip_limits).unwrap();
         let (_, p_huge) = st_huge
-            .peek_receive_key::<RustCryptoProvider>(1, Some(0), ContentType::Application, 3)
+            .peek_receive_key::<P>(1, Some(0), ContentType::Application, 3)
             .unwrap();
         assert_eq!(p_huge.newly_skipped.len(), 3);
     }
@@ -546,7 +576,17 @@ fn secret_tree_mutation_regressions() {
 // ============================================================================
 
 #[test]
-fn extensions_mutation_regressions() {
+fn extensions_mutation_regressions_rustcrypto() {
+    run_extensions_mutation_regressions::<RustCryptoProvider>();
+}
+
+#[cfg(feature = "libcrux-pq")]
+#[test]
+fn extensions_mutation_regressions_libcrux_pq() {
+    run_extensions_mutation_regressions::<LibcruxPqProvider>();
+}
+
+fn run_extensions_mutation_regressions<P: CryptoProvider>() {
     // MessageRange equal (first == last) succeeds; inverted (first > last) fails on BOTH encode & decode
     let eq_mr = MessageRange {
         sender: 0,
@@ -751,7 +791,7 @@ fn extensions_mutation_regressions() {
     // key_package_is_last_resort: normal KP -> Ok(false)
     let mut rng = DetRng(202);
     let seed = rand_seed(&mut rng);
-    let (normal_kp, _) = create_key_package::<RustCryptoProvider>(
+    let (normal_kp, _) = create_key_package::<P>(
         SUITE_25519,
         Credential::Basic(b"u".to_vec()),
         &seed,
@@ -1147,9 +1187,19 @@ fn proposals_and_queue_mutation_regressions() {
 // ============================================================================
 
 #[test]
-fn commit_and_welcome_mutation_regressions() {
+fn commit_and_welcome_mutation_regressions_rustcrypto() {
+    run_commit_and_welcome_mutation_regressions::<RustCryptoProvider>();
+}
+
+#[cfg(feature = "libcrux-pq")]
+#[test]
+fn commit_and_welcome_mutation_regressions_libcrux_pq() {
+    run_commit_and_welcome_mutation_regressions::<LibcruxPqProvider>();
+}
+
+fn run_commit_and_welcome_mutation_regressions<P: CryptoProvider>() {
     let mut rng = DetRng(303);
-    let (alice, bob, carol, _dave) = make_four_members::<RustCryptoProvider>(SUITE_25519, &mut rng);
+    let (alice, bob, carol, _dave) = make_four_members::<P>(SUITE_25519, &mut rng);
 
     // Multi-recipient Welcome already succeeded for bob (idx 0), carol (idx 1), dave (idx 2)!
     // Also explicitly verify process_welcome when our KP is at index 1 & when absent
@@ -1164,7 +1214,7 @@ fn commit_and_welcome_mutation_regressions() {
         extensions: vec![],
     });
     assert_eq!(
-        validate_incoming_proposal::<RustCryptoProvider>(
+        validate_incoming_proposal::<P>(
             SUITE_25519,
             alice.group_context(),
             alice.tree(),
@@ -1194,7 +1244,7 @@ fn commit_and_welcome_mutation_regressions() {
         .unwrap(),
     }];
     assert!(
-        validate_incoming_proposal::<RustCryptoProvider>(
+        validate_incoming_proposal::<P>(
             SUITE_25519,
             &gc_with_dict,
             alice.tree(),
@@ -1210,7 +1260,7 @@ fn commit_and_welcome_mutation_regressions() {
         .is_ok()
     );
     assert_eq!(
-        validate_incoming_proposal::<RustCryptoProvider>(
+        validate_incoming_proposal::<P>(
             SUITE_25519,
             &gc_with_dict,
             alice.tree(),
@@ -1229,11 +1279,11 @@ fn commit_and_welcome_mutation_regressions() {
     // validate_update_leaf & validate_update_leaf_keys_against_tree:
     // Create a valid Update LeafNode for leaf 1, then tamper with source, signature, and duplicate keys!
     let bob_seed = rand_seed(&mut rng);
-    let (_, fresh_pk) = hpke::derive_key_pair::<RustCryptoProvider>(SUITE_25519, &[0x77; 32]).unwrap();
+    let (_, fresh_pk) = hpke::derive_key_pair::<P>(SUITE_25519, &[0x77; 32]).unwrap();
     let make_signed_update = |enc_key: Vec<u8>, sig_seed: &[u8; 32], leaf_idx: u32, rng: &mut DetRng| -> LeafNode {
         let mut ln = LeafNode {
             encryption_key: enc_key,
-            signature_key: RustCryptoProvider::sig_public_key(SUITE_25519, sig_seed),
+            signature_key: P::sig_public_key(SUITE_25519, sig_seed),
             credential: Credential::Basic(b"bob-upd".to_vec()),
             capabilities: full_caps(SUITE_25519),
             leaf_node_source: LeafNodeSource::Update,
@@ -1241,24 +1291,24 @@ fn commit_and_welcome_mutation_regressions() {
             signature: vec![],
         };
         let tbs = ln.encode_tbs(Some(alice.group_id()), Some(leaf_idx)).unwrap();
-        ln.signature = sign_with_label::<RustCryptoProvider>(SUITE_25519, sig_seed, b"LeafNodeTBS", &tbs, rng).unwrap();
+        ln.signature = sign_with_label::<P>(SUITE_25519, sig_seed, b"LeafNodeTBS", &tbs, rng).unwrap();
         ln
     };
     let good_upd = make_signed_update(fresh_pk.clone(), &bob_seed, 1, &mut rng);
-    assert!(validate_update_leaf::<RustCryptoProvider>(SUITE_25519, alice.group_context(), 1, &good_upd).is_ok());
+    assert!(validate_update_leaf::<P>(SUITE_25519, alice.group_context(), 1, &good_upd).is_ok());
 
     // Wrong source -> InvalidLeafNode
     let mut bad_src = good_upd.clone();
     bad_src.leaf_node_source = LeafNodeSource::Commit(vec![]);
     assert_eq!(
-        validate_update_leaf::<RustCryptoProvider>(SUITE_25519, alice.group_context(), 1, &bad_src),
+        validate_update_leaf::<P>(SUITE_25519, alice.group_context(), 1, &bad_src),
         Err(Error::InvalidLeafNode)
     );
     // Bad signature -> InvalidSignature
     let mut bad_sig = good_upd.clone();
     bad_sig.signature[0] ^= 1;
     assert_eq!(
-        validate_update_leaf::<RustCryptoProvider>(SUITE_25519, alice.group_context(), 1, &bad_sig),
+        validate_update_leaf::<P>(SUITE_25519, alice.group_context(), 1, &bad_sig),
         Err(Error::InvalidSignature)
     );
 
@@ -1270,7 +1320,7 @@ fn commit_and_welcome_mutation_regressions() {
         &mut rng,
     );
     assert_eq!(
-        validate_incoming_proposal::<RustCryptoProvider>(
+        validate_incoming_proposal::<P>(
             SUITE_25519,
             alice.group_context(),
             alice.tree(),
@@ -1287,7 +1337,7 @@ fn commit_and_welcome_mutation_regressions() {
     let parent_ek = alice.tree().parent_node(3).unwrap().encryption_key.clone();
     let dup_parent_ek = make_signed_update(parent_ek, &bob_seed, 1, &mut rng);
     assert_eq!(
-        validate_incoming_proposal::<RustCryptoProvider>(
+        validate_incoming_proposal::<P>(
             SUITE_25519,
             alice.group_context(),
             alice.tree(),
@@ -1303,7 +1353,7 @@ fn commit_and_welcome_mutation_regressions() {
     // Update reusing peer leaf 0's signature key (with fresh encryption key): check validate_incoming_proposal rejects
     // Craft a tree where we know leaf 0's sig_seed to sign a valid Update for leaf 1 with leaf 0's sig_key!
     let shared_seed = rand_seed(&mut rng);
-    let mut g_sig = Group::<RustCryptoProvider>::create(
+    let mut g_sig = Group::<P>::create(
         SUITE_25519,
         b"sig-dup".to_vec(),
         Credential::Basic(b"a".to_vec()),
@@ -1317,7 +1367,7 @@ fn commit_and_welcome_mutation_regressions() {
     )
     .unwrap();
     let other_seed = rand_seed(&mut rng);
-    let (other_kp, _) = create_key_package::<RustCryptoProvider>(
+    let (other_kp, _) = create_key_package::<P>(
         SUITE_25519,
         Credential::Basic(b"b".to_vec()),
         &other_seed,
@@ -1334,7 +1384,7 @@ fn commit_and_welcome_mutation_regressions() {
     g_sig.merge_staged_commit(st_add).unwrap();
     let mut dup_sk_upd = LeafNode {
         encryption_key: fresh_pk.clone(),
-        signature_key: RustCryptoProvider::sig_public_key(SUITE_25519, &shared_seed),
+        signature_key: P::sig_public_key(SUITE_25519, &shared_seed),
         credential: Credential::Basic(b"b".to_vec()),
         capabilities: full_caps(SUITE_25519),
         leaf_node_source: LeafNodeSource::Update,
@@ -1343,9 +1393,9 @@ fn commit_and_welcome_mutation_regressions() {
     };
     let tbs = dup_sk_upd.encode_tbs(Some(g_sig.group_id()), Some(1)).unwrap();
     dup_sk_upd.signature =
-        sign_with_label::<RustCryptoProvider>(SUITE_25519, &shared_seed, b"LeafNodeTBS", &tbs, &mut rng).unwrap();
+        sign_with_label::<P>(SUITE_25519, &shared_seed, b"LeafNodeTBS", &tbs, &mut rng).unwrap();
     assert_eq!(
-        validate_incoming_proposal::<RustCryptoProvider>(
+        validate_incoming_proposal::<P>(
             SUITE_25519,
             g_sig.group_context(),
             g_sig.tree(),
@@ -1362,7 +1412,7 @@ fn commit_and_welcome_mutation_regressions() {
     let mut x509_caps = full_caps(SUITE_25519);
     x509_caps.credentials.push(Credential::X509_TYPE);
     let x_seed = rand_seed(&mut rng);
-    let (x_kp, _) = create_key_package::<RustCryptoProvider>(
+    let (x_kp, _) = create_key_package::<P>(
         SUITE_25519,
         Credential::X509(vec![b"cert".to_vec()]),
         &x_seed,
@@ -1376,7 +1426,7 @@ fn commit_and_welcome_mutation_regressions() {
     let mut asym_tree = alice.tree().clone();
     asym_tree.add_leaf(x_kp.leaf_node).unwrap();
     assert_eq!(
-        validate_tree_capabilities::<RustCryptoProvider>(SUITE_25519, &[], &asym_tree),
+        validate_tree_capabilities::<P>(SUITE_25519, &[], &asym_tree),
         Err(Error::UnsupportedCredentialType(Credential::X509_TYPE))
     );
 
@@ -1425,7 +1475,7 @@ fn commit_and_welcome_mutation_regressions() {
     .unwrap();
 
     let run_apply = |committer: Sender, items: &[ProposalOrRef]| {
-        apply_commit_proposals::<RustCryptoProvider>(
+        apply_commit_proposals::<P>(
             SUITE_25519,
             alice.group_context(),
             alice.tree(),
@@ -1541,7 +1591,7 @@ fn commit_and_welcome_mutation_regressions() {
         extension_data: vec![0],
     };
     assert_eq!(
-        create_key_package::<RustCryptoProvider>(
+        create_key_package::<P>(
             SUITE_25519,
             Credential::Basic(b"k".to_vec()),
             &kp_seed,
@@ -1559,7 +1609,7 @@ fn commit_and_welcome_mutation_regressions() {
         extension_type: 0x0A0A,
         extension_data: vec![1, 2],
     };
-    let (mut kp_ok, kp_sec) = create_key_package::<RustCryptoProvider>(
+    let (mut kp_ok, kp_sec) = create_key_package::<P>(
         SUITE_25519,
         Credential::Basic(b"k".to_vec()),
         &kp_seed,
@@ -1570,16 +1620,16 @@ fn commit_and_welcome_mutation_regressions() {
         &mut rng,
     )
     .unwrap();
-    assert!(validate_key_package::<RustCryptoProvider>(SUITE_25519, &kp_ok, &[], Some(500)).is_ok());
+    assert!(validate_key_package::<P>(SUITE_25519, &kp_ok, &[], Some(500)).is_ok());
     // Wrong suite -> CipherSuiteMismatch
     assert_eq!(
-        validate_key_package::<RustCryptoProvider>(SUITE_PQ, &kp_ok, &[], Some(500)),
+        validate_key_package::<P>(SUITE_PQ, &kp_ok, &[], Some(500)),
         Err(Error::CipherSuiteMismatch)
     );
     // Unlisted non-default KP ext 6 on validate_key_package -> UnsupportedExtension(6)
     kp_ok.extensions.push(ext6);
     assert_eq!(
-        validate_key_package::<RustCryptoProvider>(SUITE_25519, &kp_ok, &[], Some(500)),
+        validate_key_package::<P>(SUITE_25519, &kp_ok, &[], Some(500)),
         Err(Error::UnsupportedExtension(Extension::APP_DATA_DICTIONARY))
     );
     kp_ok.extensions.pop();
@@ -1592,7 +1642,7 @@ fn commit_and_welcome_mutation_regressions() {
         gi_gc.cipher_suite = gi_suite;
         gi_gc.epoch = gi_epoch;
         gi_gc.group_id = gi_gid;
-        let gi = make_group_info::<RustCryptoProvider>(
+        let gi = make_group_info::<P>(
             SUITE_25519,
             &gi_gc,
             alice.tree(),
@@ -1605,7 +1655,7 @@ fn commit_and_welcome_mutation_regressions() {
             rng,
         )
         .unwrap();
-        let psk_secret = rmls::key_schedule::compute_psk_secret::<RustCryptoProvider>(
+        let psk_secret = rmls::key_schedule::compute_psk_secret::<P>(
             SUITE_25519,
             &gs.psks
                 .iter()
@@ -1613,18 +1663,18 @@ fn commit_and_welcome_mutation_regressions() {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        let member_secret = RustCryptoProvider::hkdf_extract(
+        let member_secret = P::hkdf_extract(
             SUITE_25519,
             gs.joiner_secret.as_slice(),
             psk_secret.as_slice(),
         );
         let welcome_secret =
-            rmls::crypto::derive_secret::<RustCryptoProvider>(SUITE_25519, member_secret.as_slice(), b"welcome")
+            rmls::crypto::derive_secret::<P>(SUITE_25519, member_secret.as_slice(), b"welcome")
                 .unwrap();
         let (wk, wn) =
-            rmls::key_schedule::EpochSecrets::welcome_key_nonce::<RustCryptoProvider>(SUITE_25519, welcome_secret.as_slice())
+            rmls::key_schedule::EpochSecrets::welcome_key_nonce::<P>(SUITE_25519, welcome_secret.as_slice())
                 .unwrap();
-        let enc_gi = RustCryptoProvider::aead_seal(
+        let enc_gi = P::aead_seal(
             SUITE_25519,
             wk.as_slice(),
             wn.as_slice(),
@@ -1632,7 +1682,7 @@ fn commit_and_welcome_mutation_regressions() {
             &gi.to_bytes().unwrap(),
         )
         .unwrap();
-        let ct = hpke::encrypt_with_label::<RustCryptoProvider>(
+        let ct = hpke::encrypt_with_label::<P>(
             SUITE_25519,
             &kp_ok.init_key,
             b"Welcome",
@@ -1641,7 +1691,7 @@ fn commit_and_welcome_mutation_regressions() {
             rng,
         )
         .unwrap();
-        let kp_ref = make_key_package_ref::<RustCryptoProvider>(SUITE_25519, &kp_ok.to_bytes().unwrap()).unwrap();
+        let kp_ref = make_key_package_ref::<P>(SUITE_25519, &kp_ok.to_bytes().unwrap()).unwrap();
         Welcome {
             cipher_suite: SUITE_25519,
             secrets: vec![rmls::types::EncryptedGroupSecrets {
@@ -1667,7 +1717,7 @@ fn commit_and_welcome_mutation_regressions() {
         &mut rng,
     );
     assert_eq!(
-        process_welcome::<RustCryptoProvider>(
+        process_welcome::<P>(
             &w_dup_psk,
             &kp_ok,
             &kp_sec,
@@ -1707,7 +1757,7 @@ fn commit_and_welcome_mutation_regressions() {
         &mut rng,
     );
     assert_eq!(
-        process_welcome::<RustCryptoProvider>(
+        process_welcome::<P>(
             &w_two_resump,
             &kp_ok,
             &kp_sec,
@@ -1732,7 +1782,7 @@ fn commit_and_welcome_mutation_regressions() {
         &mut rng,
     );
     assert_eq!(
-        process_welcome::<RustCryptoProvider>(&w_bad_suite, &kp_ok, &kp_sec, None, None, &|_| None)
+        process_welcome::<P>(&w_bad_suite, &kp_ok, &kp_sec, None, None, &|_| None)
             .err(),
         Some(Error::InvalidWelcome)
     );
@@ -1750,7 +1800,7 @@ fn commit_and_welcome_mutation_regressions() {
         &mut rng,
     );
     assert_eq!(
-        process_welcome::<RustCryptoProvider>(
+        process_welcome::<P>(
             &w_reinit_ep2,
             &kp_ok,
             &kp_sec,
@@ -1773,7 +1823,7 @@ fn commit_and_welcome_mutation_regressions() {
         &mut rng,
     );
     assert_eq!(
-        process_welcome::<RustCryptoProvider>(
+        process_welcome::<P>(
             &w_reinit_same_gid,
             &kp_ok,
             &kp_sec,
@@ -1787,7 +1837,7 @@ fn commit_and_welcome_mutation_regressions() {
 
     // Unlisted KeyPackage in non-empty Welcome MUST return NoMatchingEncryptedSecrets (kills & -> |)
     let unlisted_seed = rand_seed(&mut rng);
-    let (unlisted_kp, unlisted_sec) = create_key_package::<RustCryptoProvider>(
+    let (unlisted_kp, unlisted_sec) = create_key_package::<P>(
         SUITE_25519,
         Credential::Basic(b"unlisted".to_vec()),
         &unlisted_seed,
@@ -1799,7 +1849,7 @@ fn commit_and_welcome_mutation_regressions() {
     )
     .unwrap();
     assert_eq!(
-        process_welcome::<RustCryptoProvider>(
+        process_welcome::<P>(
             &w_dup_psk,
             &unlisted_kp,
             &unlisted_sec,
@@ -1815,7 +1865,7 @@ fn commit_and_welcome_mutation_regressions() {
     // succeeding when entry 0 is valid and entry 1 has a corrupted ciphertext.
     let mut alice_dup = alice.clone();
     let fm_seed = rand_seed(&mut rng);
-    let (fm_kp, fm_sec) = Group::<RustCryptoProvider>::create_key_package(
+    let (fm_kp, fm_sec) = Group::<P>::create_key_package(
         SUITE_25519,
         Credential::Basic(b"first-match".to_vec()),
         &fm_seed,
@@ -1845,7 +1895,7 @@ fn commit_and_welcome_mutation_regressions() {
     corrupt_second.encrypted_group_secrets.ciphertext[0] ^= 0xFF;
     dup_w.secrets.push(corrupt_second);
     assert!(
-        process_welcome::<RustCryptoProvider>(&dup_w, &fm_kp, &fm_sec, None, Some(500), &|_| None)
+        process_welcome::<P>(&dup_w, &fm_kp, &fm_sec, None, Some(500), &|_| None)
             .is_ok()
     );
 }
@@ -1855,17 +1905,27 @@ fn commit_and_welcome_mutation_regressions() {
 // ============================================================================
 
 #[test]
-fn tree_and_incoming_mutation_regressions() {
+fn tree_and_incoming_mutation_regressions_rustcrypto() {
+    run_tree_and_incoming_mutation_regressions::<RustCryptoProvider>();
+}
+
+#[cfg(feature = "libcrux-pq")]
+#[test]
+fn tree_and_incoming_mutation_regressions_libcrux_pq() {
+    run_tree_and_incoming_mutation_regressions::<LibcruxPqProvider>();
+}
+
+fn run_tree_and_incoming_mutation_regressions<P: CryptoProvider>() {
     let mut rng = DetRng(404);
     let (mut alice, bob, mut carol, mut dave) =
-        make_four_members::<RustCryptoProvider>(SUITE_25519, &mut rng);
+        make_four_members::<P>(SUITE_25519, &mut rng);
 
     // Tree accessors, PartialEq, Debug with populated hash_cache
     let mut t1 = alice.tree().clone();
     assert_eq!(t1.root(), Ok(3));
     assert!(t1.parent_node(3).is_some());
     assert!(t1.parent_node(0).is_none());
-    let h_sha256 = t1.compute_and_cache_tree_hash::<RustCryptoProvider>(SUITE_25519).unwrap();
+    let h_sha256 = t1.compute_and_cache_tree_hash::<P>(SUITE_25519).unwrap();
     assert!(format!("{t1:?}").contains("REDACTED"));
     assert_eq!(t1, alice.tree().clone());
     let mut t_diff = t1.clone();
@@ -1874,27 +1934,27 @@ fn tree_and_incoming_mutation_regressions() {
     assert!(t_diff.parent_node(3).is_none());
 
     // Hash cache suite switch (SHA-256 -> SHA-384) & tree resize/truncation cache invalidation
-    let h_sha384 = t1.compute_and_cache_tree_hash::<RustCryptoProvider>(SUITE_PQ).unwrap();
+    let h_sha384 = t1.compute_and_cache_tree_hash::<P>(SUITE_PQ).unwrap();
     assert_eq!(h_sha384.len(), 48);
     assert_ne!(h_sha256, h_sha384);
     // subtree_hash with mismatched suite (t1 currently cached with SUITE_PQ) falls back cleanly
     assert_eq!(
-        t1.subtree_hash::<RustCryptoProvider>(SUITE_25519, 3, &[]).unwrap(),
+        t1.subtree_hash::<P>(SUITE_25519, 3, &[]).unwrap(),
         h_sha256
     );
     // subtree_hash with excluded leaf filtering ParentNode.unmerged_leaves & leaf exclusion
-    let h_excl_all = t1.subtree_hash::<RustCryptoProvider>(SUITE_25519, 3, &[2, 3]).unwrap();
+    let h_excl_all = t1.subtree_hash::<P>(SUITE_25519, 3, &[2, 3]).unwrap();
     assert_ne!(h_excl_all, h_sha256);
 
     // Populated ParentNode hashes differently from blank parent in fill_hash_cache AND subtree_hash
-    let h_blank_root = t_diff.compute_and_cache_tree_hash::<RustCryptoProvider>(SUITE_25519).unwrap();
+    let h_blank_root = t_diff.compute_and_cache_tree_hash::<P>(SUITE_25519).unwrap();
     assert_ne!(h_blank_root, h_sha256);
     let mut t_uncached_parent = alice.tree().clone();
     // Force uncached subtree_hash on populated parent (SUITE_PQ cache mismatch)
-    let _ = t_uncached_parent.compute_and_cache_tree_hash::<RustCryptoProvider>(SUITE_PQ).unwrap();
+    let _ = t_uncached_parent.compute_and_cache_tree_hash::<P>(SUITE_PQ).unwrap();
     assert_ne!(
-        t_uncached_parent.subtree_hash::<RustCryptoProvider>(SUITE_25519, 3, &[]).unwrap(),
-        t_diff.subtree_hash::<RustCryptoProvider>(SUITE_25519, 3, &[]).unwrap()
+        t_uncached_parent.subtree_hash::<P>(SUITE_25519, 3, &[]).unwrap(),
+        t_diff.subtree_hash::<P>(SUITE_25519, 3, &[]).unwrap()
     );
 
     // Truncation invalidates cache (remove leaves 2 & 3 -> shrinks 4 -> 2 leaves)
@@ -1902,11 +1962,11 @@ fn tree_and_incoming_mutation_regressions() {
     t_shrink.remove_leaf(3).unwrap();
     t_shrink.remove_leaf(2).unwrap();
     assert_eq!(t_shrink.n_leaves(), 2);
-    let h_after_shrink = t_shrink.tree_hash::<RustCryptoProvider>(SUITE_25519).unwrap();
+    let h_after_shrink = t_shrink.tree_hash::<P>(SUITE_25519).unwrap();
     let mut t_fresh = RatchetTree::decode_wire(&t_shrink.encode_wire().unwrap()).unwrap();
     assert_eq!(
         h_after_shrink,
-        t_fresh.compute_and_cache_tree_hash::<RustCryptoProvider>(SUITE_25519).unwrap()
+        t_fresh.compute_and_cache_tree_hash::<P>(SUITE_25519).unwrap()
     );
 
     // remove_leaf_raw leaves empty right half -> validate_structure & validate reject EmptyRightHalfTree!
@@ -1915,7 +1975,7 @@ fn tree_and_incoming_mutation_regressions() {
     t_empty_right.remove_leaf_raw(3).unwrap();
     assert_eq!(t_empty_right.validate_structure(), Err(Error::EmptyRightHalfTree));
     assert_eq!(
-        t_empty_right.validate::<RustCryptoProvider>(SUITE_25519, alice.group_id()),
+        t_empty_right.validate::<P>(SUITE_25519, alice.group_id()),
         Err(Error::EmptyRightHalfTree)
     );
     // Remove all remaining leaves -> truncate_right_halves returns InvalidTreeSize (no underflow!)
@@ -1943,7 +2003,7 @@ fn tree_and_incoming_mutation_regressions() {
     // and receives path_secret for node 1. Then Carol (leaf 2) commits with UpdatePath, encrypting
     // to parent node 1 (NOT Eve's leaf!), so Eve MUST use the key derived by apply_welcome_path_secret!
     let e_seed = rand_seed(&mut rng);
-    let (eve_kp, eve_sec) = Group::<RustCryptoProvider>::create_key_package(
+    let (eve_kp, eve_sec) = Group::<P>::create_key_package(
         SUITE_25519,
         Credential::Basic(b"eve".to_vec()),
         &e_seed,
@@ -1975,7 +2035,7 @@ fn tree_and_incoming_mutation_regressions() {
         };
         m.merge_staged_commit(*sc).unwrap();
     }
-    let mut eve = Group::<RustCryptoProvider>::join_from_welcome(
+    let mut eve = Group::<P>::join_from_welcome(
         &w_wire,
         &eve_kp,
         &eve_sec,
@@ -2000,7 +2060,7 @@ fn tree_and_incoming_mutation_regressions() {
     }
     assert!(ct_eq(carol.epoch_authenticator().unwrap(), eve.epoch_authenticator().unwrap()));
     // Validate tree with leaf 2 having LeafNodeSource::Commit (binds leaf_idx = 2 = 4/2 in LeafNodeTBS!)
-    assert!(alice.tree().validate::<RustCryptoProvider>(SUITE_25519, alice.group_id()).is_ok());
+    assert!(alice.tree().validate::<P>(SUITE_25519, alice.group_id()).is_ok());
 
     // Now Alice removes Dave (leaf 3) & Carol adds Frank (slot 3, NO UpdatePath) -> leaf 3 (rnode=6)
     // becomes an unmerged_leaf on root (node 3; node 5 is blank because leaf 3 was blank when Carol committed).
@@ -2029,7 +2089,7 @@ fn tree_and_incoming_mutation_regressions() {
         m.merge_staged_commit(*sc).unwrap();
     }
     let f_seed = rand_seed(&mut rng);
-    let (frank_kp, _) = create_key_package::<RustCryptoProvider>(
+    let (frank_kp, _) = create_key_package::<P>(
         SUITE_25519,
         Credential::Basic(b"frank".to_vec()),
         &f_seed,
@@ -2061,21 +2121,21 @@ fn tree_and_incoming_mutation_regressions() {
     }
     // Root node 3 now has unmerged_leaves == [3]: validate() MUST succeed (kills validate.rs:180, 203!)
     assert_eq!(alice.tree().parent_node(3).unwrap().unmerged_leaves, vec![3]);
-    assert!(alice.tree().validate::<RustCryptoProvider>(SUITE_25519, alice.group_id()).is_ok());
+    assert!(alice.tree().validate::<P>(SUITE_25519, alice.group_id()).is_ok());
     // Uncached & cached subtree_hash with excluded_leaves = &[3] MUST equal an independently
     // constructed tree where leaf 3 is blank and removed from root.unmerged_leaves!
     let mut t_unm = alice.tree().clone();
-    let _ = t_unm.compute_and_cache_tree_hash::<RustCryptoProvider>(SUITE_PQ).unwrap();
-    let h_ex3_uncached = t_unm.subtree_hash::<RustCryptoProvider>(SUITE_25519, 3, &[3]).unwrap();
+    let _ = t_unm.compute_and_cache_tree_hash::<P>(SUITE_PQ).unwrap();
+    let h_ex3_uncached = t_unm.subtree_hash::<P>(SUITE_25519, 3, &[3]).unwrap();
     let mut t_cached = alice.tree().clone();
-    let _ = t_cached.compute_and_cache_tree_hash::<RustCryptoProvider>(SUITE_25519).unwrap();
+    let _ = t_cached.compute_and_cache_tree_hash::<P>(SUITE_25519).unwrap();
     assert_eq!(
-        t_cached.subtree_hash::<RustCryptoProvider>(SUITE_25519, 3, &[3]).unwrap(),
+        t_cached.subtree_hash::<P>(SUITE_25519, 3, &[3]).unwrap(),
         h_ex3_uncached
     );
     assert_eq!(
-        t_cached.subtree_hash::<RustCryptoProvider>(SUITE_25519, 1, &[3]).unwrap(),
-        t_unm.subtree_hash::<RustCryptoProvider>(SUITE_25519, 1, &[3]).unwrap()
+        t_cached.subtree_hash::<P>(SUITE_25519, 1, &[3]).unwrap(),
+        t_unm.subtree_hash::<P>(SUITE_25519, 1, &[3]).unwrap()
     );
     {
         let mut p3_no_unm = alice.tree().parent_node(3).unwrap().clone();
@@ -2098,13 +2158,13 @@ fn tree_and_incoming_mutation_regressions() {
         .unwrap();
         let t_clean = RatchetTree::decode_wire(w.as_slice()).unwrap();
         assert_eq!(t_clean.n_leaves(), 4);
-        let h_clean = t_clean.subtree_hash::<RustCryptoProvider>(SUITE_25519, 3, &[]).unwrap();
+        let h_clean = t_clean.subtree_hash::<P>(SUITE_25519, 3, &[]).unwrap();
         assert_eq!(h_ex3_uncached, h_clean);
     }
 
     // 1-member ExternalCommit self-resync on a 2-leaf tree where only leaf 1 is occupied
     // (leaf 0 is blank, leaf 1 self-removes via ExternalCommit) -> exercises truncate_to_empty_single!
-    let (mut s_a, mut s_b) = make_pair::<RustCryptoProvider>(SUITE_25519, &mut rng);
+    let (mut s_a, mut s_b) = make_pair::<P>(SUITE_25519, &mut rng);
     let st_rm_a = s_b
         .create_commit(vec![Proposal::Remove(0)], false, vec![], false, Some(500), &|_| None, &mut rng)
         .unwrap();
@@ -2114,7 +2174,7 @@ fn tree_and_incoming_mutation_regressions() {
     assert_eq!(s_b.tree().n_leaves(), 2);
     let gi_sb = s_b.export_group_info(true, true, &mut rng).unwrap();
     let new_b_seed = rand_seed(&mut rng);
-    let (resynced_b, _) = Group::<RustCryptoProvider>::join_by_external_commit(
+    let (resynced_b, _) = Group::<P>::join_by_external_commit(
         &gi_sb,
         None,
         Credential::Basic(b"bob".to_vec()),
@@ -2316,7 +2376,7 @@ fn tree_and_incoming_mutation_regressions() {
     ]))
     .unwrap();
     assert_eq!(
-        t_missing_mid.validate::<RustCryptoProvider>(SUITE_25519, alice.group_id()),
+        t_missing_mid.validate::<P>(SUITE_25519, alice.group_id()),
         Err(Error::InvalidUnmergedLeaves)
     );
 
@@ -2334,7 +2394,7 @@ fn tree_and_incoming_mutation_regressions() {
     ]))
     .unwrap();
     assert_eq!(
-        t_root_ph.validate::<RustCryptoProvider>(SUITE_25519, alice.group_id()),
+        t_root_ph.validate::<P>(SUITE_25519, alice.group_id()),
         Err(Error::InvalidParentHash)
     );
     let mut p1_short_ph = parent1.clone();
@@ -2350,13 +2410,13 @@ fn tree_and_incoming_mutation_regressions() {
     ]))
     .unwrap();
     assert_eq!(
-        t_short_ph.validate::<RustCryptoProvider>(SUITE_25519, alice.group_id()),
+        t_short_ph.validate::<P>(SUITE_25519, alice.group_id()),
         Err(Error::InvalidParentHash)
     );
 
     // 6g. Tampered parent encryption_key -> parent_hash mismatch -> InvalidParentHash
     let mut p1_bad_ek = parent1.clone();
-    let (_, fresh_p_ek) = hpke::derive_key_pair::<RustCryptoProvider>(SUITE_25519, &[0x88; 32]).unwrap();
+    let (_, fresh_p_ek) = hpke::derive_key_pair::<P>(SUITE_25519, &[0x88; 32]).unwrap();
     p1_bad_ek.encryption_key = fresh_p_ek;
     let t_bad_ph = RatchetTree::decode_wire(&encode_raw_tree(&[
         Some(Node::Leaf(leaf0.clone())),
@@ -2369,47 +2429,18 @@ fn tree_and_incoming_mutation_regressions() {
     ]))
     .unwrap();
     assert_eq!(
-        t_bad_ph.validate::<RustCryptoProvider>(SUITE_25519, alice.group_id()),
+        t_bad_ph.validate::<P>(SUITE_25519, alice.group_id()),
         Err(Error::InvalidParentHash)
     );
-
-    // 6h. Valid 4-member tree with leaf 2 in unmerged_leaves of root (exercises rnode / 2 in validate_parent_node!)
-    let f_seed = rand_seed(&mut rng);
-    let (frank_kp, _) = create_key_package::<RustCryptoProvider>(
-        SUITE_25519,
-        Credential::Basic(b"frank".to_vec()),
-        &f_seed,
-        full_caps(SUITE_25519),
-        default_lt(),
-        vec![],
-        vec![],
-        &mut rng,
-    )
-    .unwrap();
-    // Alice adds Frank without UpdatePath (only Add proposal) -> Frank is placed at leaf 4 (or blank slot)
-    // and added to parent unmerged_leaves; validate() must pass with unmerged leaf >= 2!
-    let st_add_only = alice
-        .create_commit(
-            vec![Proposal::Add(Box::new(frank_kp))],
-            false,
-            vec![],
-            false,
-            Some(500),
-            &|_| None,
-            &mut rng,
-        )
-        .unwrap();
-    alice.merge_staged_commit(st_add_only).unwrap();
-    assert!(alice.tree().validate::<RustCryptoProvider>(SUITE_25519, alice.group_id()).is_ok());
 
     // 7. merge_update_path: duplicate encryption key matching pre-merge overwritten parent key -> DuplicateKeyInTree
     // Test both path-node position and leaf_node position reusing pre-merge parent1's key.
     let mut t_merge = t1.clone();
     let t1_parent1_ek = t1.parent_node(1).unwrap().encryption_key.clone();
     let mut dup_up_leaf = leaf0.clone();
-    let (_, fresh1) = hpke::derive_key_pair::<RustCryptoProvider>(SUITE_25519, &[0x91; 32]).unwrap();
-    let (_, fresh2) = hpke::derive_key_pair::<RustCryptoProvider>(SUITE_25519, &[0x92; 32]).unwrap();
-    let (_, fresh3) = hpke::derive_key_pair::<RustCryptoProvider>(SUITE_25519, &[0x93; 32]).unwrap();
+    let (_, fresh1) = hpke::derive_key_pair::<P>(SUITE_25519, &[0x91; 32]).unwrap();
+    let (_, fresh2) = hpke::derive_key_pair::<P>(SUITE_25519, &[0x92; 32]).unwrap();
+    let (_, fresh3) = hpke::derive_key_pair::<P>(SUITE_25519, &[0x93; 32]).unwrap();
     dup_up_leaf.encryption_key = fresh1;
     let bad_up_node = UpdatePath {
         leaf_node: dup_up_leaf.clone(),
@@ -2425,7 +2456,7 @@ fn tree_and_incoming_mutation_regressions() {
         ],
     };
     assert_eq!(
-        t_merge.merge_update_path::<RustCryptoProvider>(
+        t_merge.merge_update_path::<P>(
             SUITE_25519,
             alice.group_id(),
             0,
@@ -2451,7 +2482,7 @@ fn tree_and_incoming_mutation_regressions() {
         ],
     };
     assert_eq!(
-        t_merge.merge_update_path::<RustCryptoProvider>(
+        t_merge.merge_update_path::<P>(
             SUITE_25519,
             alice.group_id(),
             0,

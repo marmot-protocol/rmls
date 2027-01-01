@@ -8,13 +8,8 @@ if ! command -v cargo-mutants >/dev/null 2>&1; then
 fi
 
 # Default to min(8, half of logical CPUs) so builds stay fast without oversubscribing RAM/CPU.
-if command -v sysctl >/dev/null 2>&1; then
-    NCPUS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
-elif command -v nproc >/dev/null 2>&1; then
-    NCPUS="$(nproc 2>/dev/null || echo 4)"
-else
-    NCPUS=4
-fi
+# Chain sysctl -> nproc -> fallback so Linux hosts with procps `sysctl` (no `hw.ncpu`) use `nproc`.
+NCPUS="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
 DEFAULT_JOBS=$(( NCPUS / 2 ))
 if [ "$DEFAULT_JOBS" -lt 1 ]; then
     DEFAULT_JOBS=1

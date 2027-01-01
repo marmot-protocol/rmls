@@ -32,17 +32,16 @@ additional_cargo_args = [
     "mutation_regressions",
 ]
 
-# Triaged surviving mutants from the 875-mutant campaign (51 total):
-# Equivalent / defense-in-depth survivors:
-# - src/commit/welcome.rs:55,139 (> 5 vs >= 5: ext 5 already rejected at KeyPackage site)
-# - src/commit/welcome.rs:265-267 (5x exact_gs_len capacity hint; debug_assert_eq! elided in release)
-# - src/extensions.rs:600,635 (4x defensive checks on built-in components 1 & 2)
-# - src/secret_tree.rs:244,493,545 (3x equivalent: child < parent, max_skipped > 0 vs >= 0, len > max vs >=)
-# - src/tree/mod.rs:31,312,448,463 (4x: CachedHash Debug, 1-leaf truncate_to_empty_single, merge_update_path pre-merge check overlapped by check_unique_keys)
-# - src/tree/codec.rs:103,110,119,120 (7x secondary guards after len.is_power_of_two() / MAX_TREE_NODES=8191)
-# - src/tree/hash.rs:18,38,55,129,132,133,136,166,173 (9x semantically equivalent cache-hit vs recompute paths)
-# - src/tree/validate.rs:17,24,34,35,37,93,100,175 (15x defense-in-depth invariants already enforced in RatchetTree::decode & ParentNode::decode)
+# Triaged surviving mutants from the pre-rebase 875-mutant campaign (712 killed / 51 missed = 93.3%):
+# Equivalent / defense-in-depth survivors (by function name):
+# - src/commit/welcome.rs: validate_joiner_key_package / process_welcome (> 5 vs >= 5: ext 5 already rejected at KeyPackage site; exact_gs_len capacity hint & debug_assert_eq! elided in release)
+# - src/extensions.rs: apply_app_data_updates_with_processor (defensive checks on built-in components 1 & 2)
+# - src/secret_tree.rs: derive_node / plan_forward_receive / validate_secret_tree_params (equivalent child < parent, max_skipped > 0 vs >= 0, len > max vs >=)
+# - src/tree/mod.rs: CachedHash::fmt (Debug), truncate_to_empty_single (1-leaf guard), resolve_rec (redundant >= guard now enforced in RatchetTree::decode), merge_update_path (pre-merge check overlapped by check_unique_keys)
+# - src/tree/codec.rs: RatchetTree::decode (secondary guards after len.is_power_of_two() / MAX_TREE_NODES=8191; wire unmerged_leaves checks added in 0aa1244)
+# - src/tree/hash.rs: fill_hash_cache / subtree_hash / subtree_hash_sorted (semantically equivalent cache-hit vs recompute paths)
+# - src/tree/validate.rs: validate_structure_for_suite / check_unique_keys / validate_parent_node (defense-in-depth invariants already enforced in RatchetTree::decode & ParentNode::decode)
 # Deferred / low-value boundary survivors (not equivalent, intentionally left uncovered to keep test suite fast):
-# - src/proposals.rs:439 (> vs >= on 24 MiB MAX_PENDING_BYTES exact-byte boundary)
-# - src/tree/validate.rs:154 (non-root empty parent_hash fallback boundary)
+# - src/proposals.rs: ProposalQueue::insert (> vs >= on 24 MiB MAX_PENDING_BYTES exact-byte boundary)
+# - src/tree/validate.rs: validate_parent_node (non-root empty parent_hash fallback boundary)
 
