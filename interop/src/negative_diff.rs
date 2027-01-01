@@ -475,6 +475,16 @@ fn verify_outcome(
                     outcome.name,
                     outcome.suite
                 );
+                if let (false, Some(want), Err(got)) =
+                    (openmls_accepts, peer_check.openmls_contains, res)
+                {
+                    assert!(
+                        got.contains(want),
+                        "WRONG OpenMLS ERROR in '{}' (suite {:#06x}): got '{got}', expected to contain '{want}'",
+                        outcome.name,
+                        outcome.suite
+                    );
+                }
             }
             if let Some(res) = mlsrs_res {
                 assert_eq!(
@@ -484,6 +494,16 @@ fn verify_outcome(
                     outcome.name,
                     outcome.suite
                 );
+                if let (false, Some(want), Err(got)) =
+                    (mlsrs_accepts, peer_check.mlsrs_contains, res)
+                {
+                    assert!(
+                        got.contains(want),
+                        "WRONG mls-rs ERROR in '{}' (suite {:#06x}): got '{got}', expected to contain '{want}'",
+                        outcome.name,
+                        outcome.suite
+                    );
+                }
             }
         }
     }
@@ -1110,6 +1130,9 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let fix = LiveFixture::build(suite, next_salt());
         let mut wire = fix.valid_group_info_wire.clone();
         wire.push(0x55);
+        // Note: `join_by_external_commit_with_options` tries `MlsMessage` decode first (which
+        // returns `TrailingData`), then falls back to bare `GroupInfo` decode where the leading
+        // `MlsMessage` version+wire_format bytes (0x0001, 0x0004) are parsed as `cipher_suite=4`.
         verify_outcome(
             &fix.eval_on_targets("wire_trailing_garbage_group_info", TargetOp::ExternalJoin, &wire),
             "UnsupportedCipherSuite(4)",
@@ -1949,7 +1972,10 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
                 &wire,
             ),
             "InvalidLeafNode",
-            ANY_PEER_ERR,
+            PeerErrCheck {
+                openmls_contains: Some("InvalidLeafNodeSourceType"),
+                mlsrs_contains: None,
+            },
             ParityPolicy::RmlsStricter {
                 openmls_accepts: false,
                 mlsrs_accepts: true,
@@ -2236,7 +2262,10 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         verify_outcome(
             &fix.eval_on_targets("kp_bad_capabilities_missing_suite", TargetOp::CommitAdd, &wire),
             "InvalidLeafNode",
-            ANY_PEER_ERR,
+            PeerErrCheck {
+                openmls_contains: Some("CiphersuiteNotInCapabilities"),
+                mlsrs_contains: None,
+            },
             ParityPolicy::RmlsStricter {
                 openmls_accepts: false,
                 mlsrs_accepts: true,

@@ -2986,6 +2986,32 @@ fn run_mdk2_apis_and_triage_regressions<P: CryptoProvider>() {
             br_joined.epoch_authenticator().unwrap()
         );
 
+        // Add a third member before ReInit so omitting one member while supplying another
+        // exercises the predecessor-membership check (rather than the empty-Welcome check).
+        let (carol_fp_kp, _) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"carol-fp".to_vec()),
+            &[0x6C; 32],
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        let st_add_carol_fp = alice_fp
+            .create_commit(
+                vec![Proposal::Add(Box::new(carol_fp_kp))],
+                false,
+                vec![],
+                false,
+                Some(2000),
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        alice_fp.merge_staged_commit(st_add_carol_fp).unwrap();
+
         let st_reinit_fp = alice_fp
             .create_commit_with_options(
                 vec![Proposal::ReInit(ReInitProposal {
@@ -3020,7 +3046,20 @@ fn run_mdk2_apis_and_triage_regressions<P: CryptoProvider>() {
             "ReInit commit omits UpdatePath even when force_path=true"
         );
         // ReInit with force_path=true MUST still reject omitting a predecessor member!
+        // Supply one valid predecessor member (force-path-joiner) while omitting carol-fp
+        // so a Welcome would be produced if membership validation were absent.
         alice_fp.merge_staged_commit(st_reinit_fp).unwrap();
+        let (reinit_joiner_kp, _) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"force-path-joiner".to_vec()),
+            &[0x6D; 32],
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
         assert_eq!(
             Group::<P>::create_resumption_group_with_options(
                 &alice_fp,
@@ -3029,11 +3068,11 @@ fn run_mdk2_apis_and_triage_regressions<P: CryptoProvider>() {
                 suite,
                 vec![],
                 Credential::Basic(b"alice".to_vec()),
-                &[0x6C; 32],
+                &[0x6E; 32],
                 full_caps(suite),
                 default_lt(),
                 vec![],
-                vec![], // omits existing members!
+                vec![reinit_joiner_kp], // omits carol-fp!
                 Some(2000),
                 GroupConfig::default(),
                 rmls::group::CommitOptions {
