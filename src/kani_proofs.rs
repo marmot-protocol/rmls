@@ -577,9 +577,14 @@ fn kani_tree_math_leaf_and_subtree_range_all_u32_no_panic() {
 
 #[kani::proof]
 #[kani::unwind(4)]
-fn kani_tree_math_direct_path_and_copath_invariants() {
+fn kani_tree_math_direct_path_invariants() {
     // Covers power-of-two (1, 2, 4) and non-power-of-two (3) left-balanced trees
-    let n: u32 = if kani::any() { 3 } else { 4 };
+    let n: u32 = match kani::any::<u8>() & 3 {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        _ => 4,
+    };
     let w = tree_math::node_width(n).unwrap();
     let x: u32 = kani::any();
     kani::assume(x < w);
@@ -633,8 +638,8 @@ fn kani_secret_tree_receive_bounds_and_own_ratchet_rejection() {
         let (next_gen, retain_from) = plan_res.expect("valid forward generation must succeed");
         assert_eq!(next_gen, generation + 1);
         assert!(retain_from <= generation);
-        let retained_count = (generation - retain_from) as usize;
-        assert!(retained_count <= limits.max_skipped_keys);
+        let expected_retained = u64::from(generation).min(limits.max_skipped_keys as u64);
+        assert_eq!(u64::from(generation - retain_from), expected_retained);
     }
 }
 

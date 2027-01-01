@@ -24,7 +24,6 @@ use rmls::extensions::{
     encode_safe_aad, key_package_is_last_resort, reject_zero_or_grease, safe_aad_enabled,
     validate_extensions, validate_media_type_list, validate_message_aad,
 };
-use rmls::framing::{MlsMessage, MlsMessageBody};
 use rmls::group::{Group, GroupConfig, ProcessedMessage};
 use rmls::hpke;
 use rmls::proposals::{
@@ -329,12 +328,13 @@ fn concurrent_group_shared_cached_sig_key_and_reads_tsan() {
     #[cfg(feature = "libcrux-pq")]
     assert_send_sync::<Group<rmls::LibcruxPqProvider>>();
 
-    // Stress-test concurrent initialization of Arc<OnceLock<ExpandedSigKey>> + concurrent reads
+    // Stress-test concurrent lazy initialization of Arc<OnceLock<ExpandedSigKey>> + concurrent reads
     // across both Ed25519 (0x0001) and ML-DSA-44 (0x0020) groups under ThreadSanitizer!
+    // Use `bob` (joined via Welcome, never signed yet) so `cached_sig_key` starts uninitialized.
     for suite in [SUITE_25519, SUITE_PQ] {
         let mut rng = DetRng(0xCAFE_BABE ^ u64::from(suite.id()));
-        let (alice, _bob) = make_pair::<RustCryptoProvider>(suite, &mut rng);
-        let shared = Arc::new(alice);
+        let (_alice, bob) = make_pair::<RustCryptoProvider>(suite, &mut rng);
+        let shared = Arc::new(bob);
         let threads = 6usize;
         let barrier = Arc::new(Barrier::new(threads));
         let mut handles = Vec::with_capacity(threads);
@@ -524,18 +524,21 @@ fn secret_tree_mutation_regressions() {
         .unwrap();
     assert!(p2.newly_skipped.is_empty());
 
-    // Huge max_skipped_keys (> u32::MAX on 64-bit) must NOT truncate to 0
-    let huge_skip_limits = RatchetLimits {
-        max_forward_app: 5,
-        max_forward_handshake: 5,
-        max_skipped_keys: usize::MAX,
-    };
-    let st_huge =
-        SecretTree::new(SUITE_25519, SecretBytes::zeroed(32), 2, huge_skip_limits).unwrap();
-    let (_, p_huge) = st_huge
-        .peek_receive_key::<RustCryptoProvider>(1, Some(0), ContentType::Application, 3)
-        .unwrap();
-    assert_eq!(p_huge.newly_skipped.len(), 3);
+    // Huge max_skipped_keys (> u32::MAX on 64-bit, low 32 bits == 0) must NOT truncate to 0
+    #[cfg(target_pointer_width = "64")]
+    {
+        let huge_skip_limits = RatchetLimits {
+            max_forward_app: 5,
+            max_forward_handshake: 5,
+            max_skipped_keys: 1usize << 32,
+        };
+        let st_huge =
+            SecretTree::new(SUITE_25519, SecretBytes::zeroed(32), 2, huge_skip_limits).unwrap();
+        let (_, p_huge) = st_huge
+            .peek_receive_key::<RustCryptoProvider>(1, Some(0), ContentType::Application, 3)
+            .unwrap();
+        assert_eq!(p_huge.newly_skipped.len(), 3);
+    }
 }
 
 // ============================================================================
@@ -1608,18 +1611,6 @@ fn commit_and_welcome_mutation_regressions() {
             &gi.to_bytes().unwrap(),
         )
         .unwrap();
-        let (clean_kp, _) = create_key_package::<RustCryptoProvider>(
-            SUITE_25519,
-            Credential::Basic(b"k".to_vec()),
-            &kp_seed,
-            full_caps(SUITE_25519),
-            default_lt(),
-            vec![],
-            vec![],
-            rng,
-        )
-        .unwrap();
-        let _ = clean_kp;
         let ct = hpke::encrypt_with_label::<RustCryptoProvider>(
             SUITE_25519,
             &kp_ok.init_key,
@@ -1797,6 +1788,44 @@ fn commit_and_welcome_mutation_regressions() {
         )
         .err(),
         Some(Error::NoMatchingEncryptedSecrets)
+    );
+
+    // Duplicate `new_member` entries in Welcome MUST select the FIRST match (`eq & !found`),
+    // succeeding when entry 0 is valid and entry 1 has a corrupted ciphertext.
+    let mut alice_dup = alice.clone();
+    let fm_seed = rand_seed(&mut rng);
+    let (fm_kp, fm_sec) = Group::<RustCryptoProvider>::create_key_package(
+        SUITE_25519,
+        Credential::Basic(b"first-match".to_vec()),
+        &fm_seed,
+        full_caps(SUITE_25519),
+        default_lt(),
+        vec![],
+        vec![],
+        &mut rng,
+    )
+    .unwrap();
+    let st_fm = alice_dup
+        .create_commit(
+            vec![Proposal::Add(Box::new(fm_kp.clone()))],
+            false,
+            vec![],
+            false,
+            Some(500),
+            &|_| None,
+            &mut rng,
+        )
+        .unwrap();
+    let w_msg = rmls::framing::MlsMessage::from_bytes(st_fm.welcome.as_ref().unwrap()).unwrap();
+    let rmls::framing::MlsMessageBody::Welcome(mut dup_w) = w_msg.body else {
+        panic!("expected Welcome");
+    };
+    let mut corrupt_second = dup_w.secrets[0].clone();
+    corrupt_second.encrypted_group_secrets.ciphertext[0] ^= 0xFF;
+    dup_w.secrets.push(corrupt_second);
+    assert!(
+        process_welcome::<RustCryptoProvider>(&dup_w, &fm_kp, &fm_sec, None, Some(500), &|_| None)
+            .is_ok()
     );
 }
 
@@ -2373,8 +2402,4 @@ fn tree_and_incoming_mutation_regressions() {
             .err(),
         Some(Error::UnsupportedProtocolVersion(0))
     );
-    let _ = MlsMessage {
-        version: ProtocolVersion::Mls10,
-        body: MlsMessageBody::KeyPackage(Box::new(eve_kp)),
-    };
 }
