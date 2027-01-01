@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "rmls-grpc-client"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rmls = { path = "../..", features = ["libcrux-pq"] }
+prost = "0.13"
+rand_core = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+tonic = "0.13"
+
+[build-dependencies]
+tonic-build = "0.13"

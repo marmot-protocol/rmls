@@ -2720,6 +2720,7 @@ fn run_mdk2_apis_and_triage_regressions<P: CryptoProvider>() {
                 rmls::group::CommitOptions {
                     app_processor: None,
                     omit_welcome_ratchet_tree: true,
+                    force_path: false,
                 },
                 &no_psks,
                 &mut rng,
@@ -2779,6 +2780,285 @@ fn run_mdk2_apis_and_triage_regressions<P: CryptoProvider>() {
         assert_eq!(
             joiner.epoch_authenticator().unwrap(),
             alice.epoch_authenticator().unwrap()
+        );
+
+        // 2b. CommitOptions::force_path forces an UpdatePath + Welcome path_secret on Add-only
+        // commits (RFC 9420 §12.4.1), omits path on ReInit commits (RFC 9420 §12.4), and
+        // create_resumption_group_with_options preserves ReInit/Branch membership validation.
+        let mut alice_fp = alice.clone();
+        let (fp_kp, fp_sec) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"force-path-joiner".to_vec()),
+            &[0x67; 32],
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        let st_fp = alice_fp
+            .create_commit_with_options(
+                vec![Proposal::Add(Box::new(fp_kp.clone()))],
+                false,
+                vec![],
+                false,
+                Some(2000),
+                rmls::group::CommitOptions {
+                    force_path: true,
+                    ..rmls::group::CommitOptions::default()
+                },
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        let fp_commit_msg =
+            rmls::framing::MlsMessage::from_bytes(st_fp.commit_message.as_ref().unwrap()).unwrap();
+        let rmls::framing::MlsMessageBody::PublicMessage(fp_pm) = fp_commit_msg.body else {
+            panic!("expected PublicMessage");
+        };
+        let rmls::framing::FramedContentBody::Commit(fp_c) = fp_pm.content.body else {
+            panic!("expected Commit");
+        };
+        assert!(
+            fp_c.path.is_some(),
+            "CommitOptions::force_path must emit an UpdatePath on Add-only commits"
+        );
+        let fp_welcome = st_fp.welcome.clone().unwrap();
+        // Directly decrypt Welcome GroupSecrets and verify path_secret is present!
+        let rmls::framing::MlsMessage {
+            body: rmls::framing::MlsMessageBody::Welcome(fp_wel_obj),
+            ..
+        } = rmls::framing::MlsMessage::from_bytes(&fp_welcome).unwrap()
+        else {
+            panic!("expected Welcome");
+        };
+        let gs_bytes = rmls::hpke::decrypt_with_label::<P>(
+            suite,
+            fp_sec.init_sk.as_array(),
+            b"Welcome",
+            &fp_wel_obj.encrypted_group_info,
+            &fp_wel_obj.secrets[0].encrypted_group_secrets,
+        )
+        .unwrap();
+        let gs = rmls::types::GroupSecrets::from_bytes(gs_bytes.as_slice()).unwrap();
+        assert!(
+            gs.path_secret.is_some(),
+            "force_path Welcome MUST deliver a path_secret in GroupSecrets"
+        );
+        alice_fp.merge_staged_commit(st_fp).unwrap();
+        let fp_joined = Group::<P>::join_from_welcome_at(
+            &fp_welcome,
+            &fp_kp,
+            &fp_sec,
+            None,
+            Some(2000),
+            GroupConfig::default(),
+            &no_psks,
+        )
+        .expect("join from force_path Welcome with path_secret");
+        assert_eq!(
+            alice_fp.epoch_authenticator().unwrap(),
+            fp_joined.epoch_authenticator().unwrap()
+        );
+
+        // Branch with force_path + omit_welcome_ratchet_tree MUST still reject an outsider!
+        let (outsider_kp, _) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"branch-outsider".to_vec()),
+            &[0x68; 32],
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(
+            Group::<P>::create_resumption_group_with_options(
+                &alice_fp,
+                ResumptionPskUsage::Branch,
+                b"branch-bad-outsider".to_vec(),
+                suite,
+                vec![],
+                Credential::Basic(b"alice".to_vec()),
+                &[0x69; 32],
+                full_caps(suite),
+                default_lt(),
+                vec![],
+                vec![outsider_kp],
+                Some(2000),
+                GroupConfig::default(),
+                rmls::group::CommitOptions {
+                    force_path: true,
+                    omit_welcome_ratchet_tree: true,
+                    ..rmls::group::CommitOptions::default()
+                },
+                None,
+                &mut rng,
+            )
+            .err(),
+            Some(Error::ReInitError)
+        );
+        // Valid Branch with force_path + omit_welcome_ratchet_tree delivers path_secret & omits tree
+        let (br_kp, br_sec) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"force-path-joiner".to_vec()),
+            &[0x6A; 32],
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        let (br_group, br_wel) = Group::<P>::create_resumption_group_with_options(
+            &alice_fp,
+            ResumptionPskUsage::Branch,
+            b"branch-fp-oob".to_vec(),
+            suite,
+            vec![],
+            Credential::Basic(b"alice".to_vec()),
+            &[0x6B; 32],
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![br_kp.clone()],
+            Some(2000),
+            GroupConfig::default(),
+            rmls::group::CommitOptions {
+                force_path: true,
+                omit_welcome_ratchet_tree: true,
+                ..rmls::group::CommitOptions::default()
+            },
+            None,
+            &mut rng,
+        )
+        .unwrap();
+        let rmls::framing::MlsMessage {
+            body: rmls::framing::MlsMessageBody::Welcome(br_wel_obj),
+            ..
+        } = rmls::framing::MlsMessage::from_bytes(&br_wel).unwrap()
+        else {
+            panic!("expected Welcome");
+        };
+        let br_gs_bytes = rmls::hpke::decrypt_with_label::<P>(
+            suite,
+            br_sec.init_sk.as_array(),
+            b"Welcome",
+            &br_wel_obj.encrypted_group_info,
+            &br_wel_obj.secrets[0].encrypted_group_secrets,
+        )
+        .unwrap();
+        let br_gs = rmls::types::GroupSecrets::from_bytes(br_gs_bytes.as_slice()).unwrap();
+        assert!(
+            br_gs.path_secret.is_some(),
+            "Branch with force_path=true MUST deliver a path_secret in GroupSecrets"
+        );
+        // Must fail without external_tree (proves omit_welcome_ratchet_tree took effect)
+        assert_eq!(
+            Group::<P>::join_branch_from_welcome(
+                &fp_joined,
+                &br_wel,
+                &br_kp,
+                &br_sec,
+                None,
+                Some(2000),
+                GroupConfig::default(),
+            )
+            .err(),
+            Some(Error::InvalidWelcome)
+        );
+        let br_tree =
+            rmls::tree::RatchetTree::decode_wire(&br_group.export_ratchet_tree().unwrap()).unwrap();
+        let br_joined = Group::<P>::join_branch_from_welcome(
+            &fp_joined,
+            &br_wel,
+            &br_kp,
+            &br_sec,
+            Some(br_tree),
+            Some(2000),
+            GroupConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            br_group.epoch_authenticator().unwrap(),
+            br_joined.epoch_authenticator().unwrap()
+        );
+
+        let st_reinit_fp = alice_fp
+            .create_commit_with_options(
+                vec![Proposal::ReInit(ReInitProposal {
+                    group_id: b"reinit-force-path-gid".to_vec(),
+                    version: ProtocolVersion::Mls10,
+                    cipher_suite: suite,
+                    extensions: vec![],
+                })],
+                false,
+                vec![],
+                false,
+                Some(2000),
+                rmls::group::CommitOptions {
+                    force_path: true,
+                    ..rmls::group::CommitOptions::default()
+                },
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        let re_msg =
+            rmls::framing::MlsMessage::from_bytes(st_reinit_fp.commit_message.as_ref().unwrap())
+                .unwrap();
+        let rmls::framing::MlsMessageBody::PublicMessage(re_pm) = re_msg.body else {
+            panic!("expected PublicMessage");
+        };
+        let rmls::framing::FramedContentBody::Commit(re_c) = re_pm.content.body else {
+            panic!("expected Commit");
+        };
+        assert!(
+            re_c.path.is_none(),
+            "ReInit commit omits UpdatePath even when force_path=true"
+        );
+        // ReInit with force_path=true MUST still reject omitting predecessor members!
+        // Supply one valid predecessor member (force-path-joiner) while omitting the rest
+        // of alice_fp's existing members so a Welcome would be produced if membership
+        // validation were absent.
+        alice_fp.merge_staged_commit(st_reinit_fp).unwrap();
+        let (reinit_joiner_kp, _) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"force-path-joiner".to_vec()),
+            &[0x6D; 32],
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(
+            Group::<P>::create_resumption_group_with_options(
+                &alice_fp,
+                ResumptionPskUsage::Reinit,
+                b"reinit-force-path-gid".to_vec(),
+                suite,
+                vec![],
+                Credential::Basic(b"alice".to_vec()),
+                &[0x6E; 32],
+                full_caps(suite),
+                default_lt(),
+                vec![],
+                vec![reinit_joiner_kp], // omits all other predecessor members!
+                Some(2000),
+                GroupConfig::default(),
+                rmls::group::CommitOptions {
+                    force_path: true,
+                    ..rmls::group::CommitOptions::default()
+                },
+                None,
+                &mut rng,
+            )
+            .err(),
+            Some(Error::ReInitError)
         );
         let msg = alice
             .create_application_message(b"welcome-oob-works", vec![], &mut rng)

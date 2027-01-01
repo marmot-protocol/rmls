@@ -18,7 +18,7 @@ use crate::types::{
     ProtocolVersion, Psk, ResumptionPskUsage, Result, Sender, WireFormat,
 };
 
-use super::{CredentialMatcher, Group, GroupConfig};
+use super::{CommitOptions, CredentialMatcher, Group, GroupConfig};
 
 fn credential_in_parent(
     cred: &Credential,
@@ -126,6 +126,47 @@ impl<P: CryptoProvider> Group<P> {
         identity_matcher: Option<&CredentialMatcher<'_>>,
         rng: &mut impl CryptoRng,
     ) -> Result<(Self, Vec<u8>)> {
+        Self::create_resumption_group_with_options(
+            predecessor,
+            usage,
+            new_group_id,
+            new_suite,
+            new_extensions,
+            creator_credential,
+            creator_sig_seed,
+            creator_capabilities,
+            creator_lifetime,
+            creator_leaf_extensions,
+            member_key_packages,
+            now_secs,
+            config,
+            CommitOptions::default(),
+            identity_matcher,
+            rng,
+        )
+    }
+
+    /// Like `create_resumption_group_with_matcher`, additionally threading [`CommitOptions`]
+    /// (e.g. `force_path`, `omit_welcome_ratchet_tree`) into the initial resumption Commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_resumption_group_with_options(
+        predecessor: &Self,
+        usage: ResumptionPskUsage,
+        new_group_id: Vec<u8>,
+        new_suite: CipherSuite,
+        new_extensions: Vec<Extension>,
+        creator_credential: Credential,
+        creator_sig_seed: &[u8; 32],
+        creator_capabilities: Capabilities,
+        creator_lifetime: Lifetime,
+        creator_leaf_extensions: Vec<Extension>,
+        member_key_packages: Vec<KeyPackage>,
+        now_secs: Option<u64>,
+        config: GroupConfig,
+        commit_opts: CommitOptions<'_>,
+        identity_matcher: Option<&CredentialMatcher<'_>>,
+        rng: &mut impl CryptoRng,
+    ) -> Result<(Self, Vec<u8>)> {
         let parent_list: Vec<&Credential> =
             predecessor.members().map(|(_, l)| &l.credential).collect();
         let parent_set: HashSet<&Credential> = parent_list.iter().copied().collect();
@@ -223,12 +264,13 @@ impl<P: CryptoProvider> Group<P> {
             .collect();
         proposals.push(Proposal::PreSharedKey(psk_id.clone()));
 
-        let mut staged = new_group.create_commit(
+        let mut staged = new_group.create_commit_with_options(
             proposals,
             false,
             aad,
             false,
             now_secs,
+            commit_opts,
             &|id| {
                 if id == &psk_id {
                     Some(rpsk.clone())

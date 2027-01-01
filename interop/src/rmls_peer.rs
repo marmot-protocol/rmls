@@ -50,11 +50,15 @@ fn interop_caps() -> Capabilities {
     }
 }
 
-fn interop_lifetime() -> Lifetime {
-    let now = std::time::SystemTime::now()
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_secs();
+        .as_secs()
+}
+
+fn interop_lifetime() -> Lifetime {
+    let now = now_secs();
     Lifetime {
         not_before: now.saturating_sub(3600),
         not_after: now + 604_800,
@@ -65,9 +69,9 @@ pub struct RmlsPeer<P: CryptoProvider> {
     kind: ImplKind,
     suite: CipherSuite,
     id: Vec<u8>,
-    sig_seed: [u8; 32],
+    pub sig_seed: [u8; 32],
     rng: DetRng,
-    kp: Option<(KeyPackage, KeyPackageSecrets)>,
+    pub kp: Option<(KeyPackage, KeyPackageSecrets)>,
     pub group: Option<Group<P>>,
 }
 
@@ -297,6 +301,85 @@ impl<P: CryptoProvider> InteropPeer for RmlsPeer<P> {
 
     fn try_process_commit_expect_err(&mut self, wire: &[u8]) {
         assert!(self.g().process_message(wire, None, &|_| None).is_err());
+    }
+
+    fn try_process_message(&mut self, wire: &[u8]) -> Result<(), String> {
+        let now = now_secs();
+        let res = self
+            .g()
+            .process_message(wire, Some(now), &|_| None)
+            .map_err(|e| format!("{e:?}"))?;
+        if let ProcessedMessage::StagedCommit(st) = res {
+            self.g()
+                .merge_staged_commit(*st)
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        Ok(())
+    }
+
+    fn try_join_welcome(&mut self, welcome_wire: &[u8]) -> Result<(), String> {
+        let (kp, sec) = self
+            .kp
+            .as_ref()
+            .ok_or_else(|| "no key package".to_string())?;
+        let g = Group::<P>::join_from_welcome_at(
+            welcome_wire,
+            kp,
+            sec,
+            None,
+            Some(now_secs()),
+            GroupConfig::default(),
+            &|_| None,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        self.group = Some(g);
+        Ok(())
+    }
+
+    fn try_external_join(&mut self, group_info_wire: &[u8]) -> Result<(), String> {
+        let opts = rmls::group::ExternalCommitOptions {
+            now_secs: Some(now_secs()),
+            ..rmls::group::ExternalCommitOptions::default()
+        };
+        let (g, _) = Group::<P>::join_by_external_commit_with_options(
+            group_info_wire,
+            None,
+            Credential::Basic(self.id.clone()),
+            &self.sig_seed,
+            interop_caps(),
+            vec![],
+            vec![],
+            vec![],
+            GroupConfig::default(),
+            opts,
+            &|_| None,
+            &mut self.rng,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        self.group = Some(g);
+        Ok(())
+    }
+
+    fn try_commit_add(&mut self, kp_wire: &[u8]) -> Result<(), String> {
+        let msg = MlsMessage::from_bytes(kp_wire).map_err(|e| format!("{e:?}"))?;
+        let MlsMessageBody::KeyPackage(kp) = msg.body else {
+            return Err("not a KeyPackage".to_string());
+        };
+        let now = now_secs();
+        let g = self.group.as_mut().ok_or_else(|| "no group".to_string())?;
+        let st = g
+            .create_commit(
+                vec![Proposal::Add(kp)],
+                false,
+                vec![],
+                false,
+                Some(now),
+                &|_| None,
+                &mut self.rng,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        g.merge_staged_commit(st).map_err(|e| format!("{e:?}"))?;
+        Ok(())
     }
 
     fn encrypt_app(&mut self, plaintext: &[u8]) -> Vec<u8> {

@@ -3,6 +3,7 @@
 //! across all 4 Marmot cipher suites (0x0001, 0x0003, 0x0010, 0x0020).
 
 mod mlsrs_peer;
+mod negative_diff;
 mod openmls_peer;
 mod peer;
 mod rmls_peer;
@@ -1280,6 +1281,12 @@ fn main() {
         };
         scenario_randomized_differential(suite, r, epochs_per_round);
     }
+
+    let mut total_neg_cases = 0usize;
+    for suite in [0x0001u16, 0x0003, 0x0010, 0x0020] {
+        total_neg_cases += negative_diff::run_negative_differential_suite(suite);
+    }
+    println!("PASS ALL NEGATIVE DIFFERENTIAL SUITES ({total_neg_cases} suite-cases).");
 
     println!("ALL 4-WAY DIFFERENTIAL INTEROP SUITES PASSED.");
 }
