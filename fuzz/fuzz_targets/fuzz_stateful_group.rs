@@ -359,6 +359,21 @@ fuzz_target!(|data: &[u8]| {
                         }
                     }
                     members[target] = (new_sk, target_id, resynced);
+                    if let Some((idx, _, ref wire, _)) = delayed_msg
+                        && idx == target
+                    {
+                        // A freshly externally-resynced member starts at the new epoch with no
+                        // pre-resync epoch history (RFC 9420 forward secrecy), so any pre-resync
+                        // delayed application message must be rejected with `Error::InvalidEpoch`.
+                        assert_eq!(
+                            members[target]
+                                .2
+                                .process_message(wire, Some(100), &psk_lookup)
+                                .err(),
+                            Some(Error::InvalidEpoch)
+                        );
+                        delayed_msg = None;
+                    }
                 } else {
                     let mut sk = [0u8; 32];
                     rng.fill_bytes(&mut sk);

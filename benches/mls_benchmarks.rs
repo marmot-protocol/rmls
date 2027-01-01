@@ -5,7 +5,9 @@
 //! - Covers steady-state `O(log N)` commits, sparse (unmerged-leaf) commits, dirty-tree hash,
 //!   snapshot v2 encode/restore, application encrypt+decrypt, and 100/500-member batch Welcome!
 
-use criterion::{BatchSize, BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
+use std::hint::black_box;
+
+use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use rand_core::{Rng, TryCryptoRng, TryRng};
 use rmls::crypto::{CryptoProvider, RustCryptoProvider};
 #[cfg(feature = "libcrux-pq")]
