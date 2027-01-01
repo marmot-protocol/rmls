@@ -222,6 +222,49 @@ impl<C: MlsConfig> InteropPeer for MlsRsPeer<C> {
         assert!(self.g().process_incoming_message(msg).is_err());
     }
 
+    fn try_process_message(&mut self, wire: &[u8]) -> Result<(), String> {
+        let msg = MlsMessage::from_bytes(wire).map_err(|e| format!("{e:?}"))?;
+        self.g()
+            .process_incoming_message(msg)
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    fn try_join_welcome(&mut self, welcome_wire: &[u8]) -> Result<(), String> {
+        let msg = MlsMessage::from_bytes(welcome_wire).map_err(|e| format!("{e:?}"))?;
+        let (g, _) = self
+            .client
+            .join_group(None, &msg, None)
+            .map_err(|e| format!("{e:?}"))?;
+        self.group = Some(g);
+        Ok(())
+    }
+
+    fn try_external_join(&mut self, group_info_wire: &[u8]) -> Result<(), String> {
+        let gi = MlsMessage::from_bytes(group_info_wire).map_err(|e| format!("{e:?}"))?;
+        let (g, _) = self
+            .client
+            .commit_external(gi)
+            .map_err(|e| format!("{e:?}"))?;
+        self.group = Some(g);
+        Ok(())
+    }
+
+    fn try_commit_add(&mut self, kp_wire: &[u8]) -> Result<(), String> {
+        let kp = MlsMessage::from_bytes(kp_wire).map_err(|e| format!("{e:?}"))?;
+        let _ = self
+            .g()
+            .commit_builder()
+            .add_member(kp)
+            .map_err(|e| format!("{e:?}"))?
+            .build()
+            .map_err(|e| format!("{e:?}"))?;
+        self.g()
+            .apply_pending_commit()
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(())
+    }
+
     fn encrypt_app(&mut self, plaintext: &[u8]) -> Vec<u8> {
         self.g()
             .encrypt_application_message(plaintext, vec![])

@@ -54,6 +54,11 @@ pub trait InteropPeer {
     fn process_commit(&mut self, wire: &[u8], expect_removed: bool);
     fn try_process_commit_expect_err(&mut self, wire: &[u8]);
 
+    fn try_process_message(&mut self, wire: &[u8]) -> Result<(), String>;
+    fn try_join_welcome(&mut self, welcome_wire: &[u8]) -> Result<(), String>;
+    fn try_external_join(&mut self, group_info_wire: &[u8]) -> Result<(), String>;
+    fn try_commit_add(&mut self, kp_wire: &[u8]) -> Result<(), String>;
+
     fn encrypt_app(&mut self, plaintext: &[u8]) -> Vec<u8>;
     fn decrypt_app(&mut self, wire: &[u8]) -> Vec<u8>;
 

@@ -1,0 +1,50 @@
+# Reproducible Cisco mlspp (C++ / OpenSSL) IETF MLSClient gRPC interop server.
+# Uses Ubuntu 24.04 system packages (OpenSSL 3, gRPC, Protobuf, ICU, gflags, nlohmann-json)
+# instead of building vcpkg from source, cutting build time from ~30 min to ~1 min.
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    cmake \
+    ninja-build \
+    g++ \
+    pkg-config \
+    libssl-dev \
+    libgrpc++-dev \
+    libprotobuf-dev \
+    protobuf-compiler \
+    protobuf-compiler-grpc \
+    libgflags-dev \
+    libicu-dev \
+    nlohmann-json3-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+# Pin Cisco mlspp to a verified main commit (reproducible build)
+ARG MLSPP_REV=fc724c3100ce3b5d8565dbd6d93648a440991a8c
+RUN git clone --depth 1 https://github.com/cisco/mlspp.git \
+    && cd mlspp \
+    && git fetch --depth 1 origin "${MLSPP_REV}" \
+    && git checkout "${MLSPP_REV}"
+
+# Build & install mlspp core library (OpenSSL 3)
+RUN cmake -S /src/mlspp -B /src/mlspp/build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr/local \
+    -DTESTING=OFF \
+    && cmake --build /src/mlspp/build -j"$(nproc)" \
+    && cmake --install /src/mlspp/build
+
+# Build the official mlspp_client gRPC interop binary
+RUN cmake -S /src/mlspp/cmd/interop -B /src/mlspp/cmd/interop/build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_PREFIX_PATH=/usr/local \
+    && cmake --build /src/mlspp/cmd/interop/build --target mlspp_client -j"$(nproc)"
+
+EXPOSE 50052
+ENTRYPOINT ["/src/mlspp/cmd/interop/build/mlspp_client"]
+CMD ["-live", "50052"]

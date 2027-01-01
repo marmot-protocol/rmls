@@ -263,6 +263,93 @@ impl InteropPeer for OpenMlsPeer {
         assert!(g.process_message(&self.p, pm).is_err());
     }
 
+    fn try_process_message(&mut self, wire: &[u8]) -> Result<(), String> {
+        let msg = MlsMessageIn::tls_deserialize_exact_bytes(wire).map_err(|e| format!("{e:?}"))?;
+        let pm = msg
+            .try_into_protocol_message()
+            .map_err(|e| format!("{e:?}"))?;
+        let g = self.group.as_mut().ok_or_else(|| "no group".to_string())?;
+        let processed = g
+            .process_message(&self.p, pm)
+            .map_err(|e| format!("{e:?}"))?;
+        match processed.into_content() {
+            ProcessedMessageContent::ApplicationMessage(_) => Ok(()),
+            ProcessedMessageContent::ProposalMessage(prop)
+            | ProcessedMessageContent::ExternalJoinProposalMessage(prop) => g
+                .store_pending_proposal(self.p.storage(), *prop)
+                .map_err(|e| format!("{e:?}")),
+            ProcessedMessageContent::StagedCommitMessage(sc) => g
+                .merge_staged_commit(&self.p, *sc)
+                .map_err(|e| format!("{e:?}")),
+            _ => Ok(()),
+        }
+    }
+
+    fn try_join_welcome(&mut self, welcome_wire: &[u8]) -> Result<(), String> {
+        let msg = MlsMessageIn::tls_deserialize_exact_bytes(welcome_wire)
+            .map_err(|e| format!("{e:?}"))?;
+        let MlsMessageBodyIn::Welcome(w) = msg.extract() else {
+            return Err("not a Welcome".to_string());
+        };
+        let cfg = MlsGroupJoinConfig::builder()
+            .wire_format_policy(self.wire_policy)
+            .use_ratchet_tree_extension(true)
+            .build();
+        let staged = StagedWelcome::new_from_welcome(&self.p, &cfg, w, None)
+            .map_err(|e| format!("{e:?}"))?;
+        let g = staged
+            .into_group(&self.p)
+            .map_err(|e| format!("{e:?}"))?;
+        self.group = Some(g);
+        Ok(())
+    }
+
+    fn try_external_join(&mut self, group_info_wire: &[u8]) -> Result<(), String> {
+        let msg = MlsMessageIn::tls_deserialize_exact_bytes(group_info_wire)
+            .map_err(|e| format!("{e:?}"))?;
+        let MlsMessageBodyIn::GroupInfo(info) = msg.extract() else {
+            return Err("not a GroupInfo".to_string());
+        };
+        let cfg = MlsGroupJoinConfig::builder()
+            .wire_format_policy(self.wire_policy)
+            .use_ratchet_tree_extension(true)
+            .build();
+        let (group, _bundle) = MlsGroup::external_commit_builder()
+            .with_config(cfg)
+            .build_group(&self.p, info, self.cred.clone())
+            .map_err(|e| format!("{e:?}"))?
+            .leaf_node_parameters(
+                LeafNodeParameters::builder()
+                    .with_capabilities(caps())
+                    .build(),
+            )
+            .load_psks(self.p.storage())
+            .map_err(|e| format!("{e:?}"))?
+            .build(self.p.crypto(), &self.sk, |_| true)
+            .map_err(|e| format!("{e:?}"))?
+            .finalize(&self.p)
+            .map_err(|e| format!("{e:?}"))?;
+        self.group = Some(group);
+        Ok(())
+    }
+
+    fn try_commit_add(&mut self, kp_wire: &[u8]) -> Result<(), String> {
+        let msg = MlsMessageIn::tls_deserialize_exact_bytes(kp_wire)
+            .map_err(|e| format!("{e:?}"))?;
+        let MlsMessageBodyIn::KeyPackage(kp) = msg.extract() else {
+            return Err("not a KeyPackage".to_string());
+        };
+        let kp = kp
+            .validate(self.p.crypto(), ProtocolVersion::Mls10)
+            .map_err(|e| format!("{e:?}"))?;
+        let g = self.group.as_mut().ok_or_else(|| "no group".to_string())?;
+        g.add_members(&self.p, &self.sk, &[kp])
+            .map_err(|e| format!("{e:?}"))?;
+        g.merge_pending_commit(&self.p)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(())
+    }
+
     fn encrypt_app(&mut self, plaintext: &[u8]) -> Vec<u8> {
         let g = self.group.as_mut().expect("active");
         encode(

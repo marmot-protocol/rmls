@@ -1,0 +1,22 @@
+# Builds the rmls IETF MLSClient gRPC interop server inside Docker (no host protoc required).
+# Build from the repository root:
+#   docker build -t rmls-interop-rmls -f interop/mlspp-grpc/Dockerfile.rmls .
+FROM rust:1-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY benches ./benches
+COPY interop/mlspp-grpc ./interop/mlspp-grpc
+
+RUN cargo build --release --manifest-path /workspace/interop/mlspp-grpc/Cargo.toml
+
+EXPOSE 50051
+ENTRYPOINT ["/workspace/interop/mlspp-grpc/target/release/rmls-grpc-client"]
+CMD ["--port", "50051", "--backend", "rustcrypto"]

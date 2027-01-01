@@ -164,6 +164,22 @@ impl InteropPeer for ZmlsPeer {
         assert!(self.call_raw(7, wire).is_err());
     }
 
+    fn try_process_message(&mut self, wire: &[u8]) -> Result<(), String> {
+        self.call_raw(7, wire).map(|_| ())
+    }
+
+    fn try_join_welcome(&mut self, welcome_wire: &[u8]) -> Result<(), String> {
+        self.call_raw(2, welcome_wire).map(|_| ())
+    }
+
+    fn try_external_join(&mut self, group_info_wire: &[u8]) -> Result<(), String> {
+        self.call_raw(25, group_info_wire).map(|_| ())
+    }
+
+    fn try_commit_add(&mut self, kp_wire: &[u8]) -> Result<(), String> {
+        self.call_raw(3, kp_wire).map(|_| ())
+    }
+
     fn encrypt_app(&mut self, plaintext: &[u8]) -> Vec<u8> {
         self.call(8, plaintext)
     }
