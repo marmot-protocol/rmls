@@ -1,4 +1,4 @@
-//! OpenMLS (`d8f4c85cd43e`) adapter across all 4 cipher suites (0x0001, 0x0003, 0x0010, 0x0020).
+//! OpenMLS adapter across all 4 cipher suites (0x0001, 0x0003, 0x0010, 0x0020).
 
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;

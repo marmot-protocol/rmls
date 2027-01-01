@@ -18,10 +18,10 @@ libfuzzer-sys = "0.4"
 rand_core = "0.10"
 rmls = { path = ".." }
 tls_codec = { version = "0.5", features = ["mls"] }
-openmls = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
-openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
-openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
-openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
+openmls = { git = "https://github.com/openmls/openmls.git", rev = "00fe01bd92eb660fd87658c0ac91e8293f5d5f0d", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
+openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "00fe01bd92eb660fd87658c0ac91e8293f5d5f0d", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
+openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev = "00fe01bd92eb660fd87658c0ac91e8293f5d5f0d", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls.git", rev = "00fe01bd92eb660fd87658c0ac91e8293f5d5f0d", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
 
 [[bin]]
 name = "fuzz_wire_roundtrip"

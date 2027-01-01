@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: '1.100.1'
+          toolchain: '1.101.0'
           components: clippy
       - name: Verify zero proc-macros in rmls normal dependency tree
         run: |
@@ -77,16 +77,16 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: '1.100.1'
+          toolchain: '1.101.0'
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '21'
-      - name: Install pinned Lean 4 (elan v4.2.0 + Lean v4.37.1) & tla2tools.jar (v1.7.4) with SHA-256 verification
+      - name: Install pinned Lean 4 (elan v4.5.0 + Lean v4.37.1) & tla2tools.jar (v1.7.4) with SHA-256 verification
         run: |
           curl -sSfL -o /tmp/elan.tar.gz \
-            https://github.com/leanprover/elan/releases/download/v4.2.0/elan-x86_64-unknown-linux-gnu.tar.gz
-          echo "620db834935d0da55ac9cda207b2e370e8034061cbb0228af5eb6c14b02f0c0c  /tmp/elan.tar.gz" | sha256sum -c -
+            https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          echo "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  /tmp/elan.tar.gz" | sha256sum -c -
           tar -xzf /tmp/elan.tar.gz -C /tmp elan-init
           /tmp/elan-init -y --default-toolchain leanprover/lean4:v4.37.1
           rm -f /tmp/elan.tar.gz /tmp/elan-init
@@ -122,7 +122,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: '1.100.1'
+          toolchain: '1.101.0'
       - name: Run cross-implementation differential interop (rmls-rc <-> rmls-libcrux <-> OpenMLS <-> mls-rs)
         env:
           RMLS_INTEROP_ROUNDS: "15"
