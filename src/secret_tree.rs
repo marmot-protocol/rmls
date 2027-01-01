@@ -105,6 +105,83 @@ pub fn ratchet_next_secret<P: CryptoProvider>(
     derive_tree_secret::<P>(suite, secret, b"secret", generation, suite.hash_len())
 }
 
+/// Validate `SecretTree::new` parameters across all `u32`/`usize` inputs and return `(width, root)`.
+#[inline]
+pub(crate) fn validate_secret_tree_params(
+    suite: CipherSuite,
+    n_leaves: u32,
+    secret_len: usize,
+) -> Result<(usize, usize)> {
+    if n_leaves == 0 || n_leaves > tree_math::MAX_LEAVES {
+        return Err(Error::InvalidTreeSize);
+    }
+    if secret_len != suite.hash_len() {
+        return Err(Error::InvalidKeyLength);
+    }
+    let width = tree_math::node_width(n_leaves)? as usize;
+    let root = tree_math::root(n_leaves)? as usize;
+    Ok((width, root))
+}
+
+/// Validate outbound send leaf bounds and generation increment without overflow.
+#[inline]
+pub(crate) fn validate_send_generation(
+    n_leaves: u32,
+    own_leaf: u32,
+    generation: u32,
+) -> Result<u32> {
+    if own_leaf >= n_leaves {
+        return Err(Error::NodeOutOfBounds);
+    }
+    generation
+        .checked_add(1)
+        .ok_or(Error::GenerationOutOfRange)
+}
+
+/// Validate receive-side `(sender_leaf, own_leaf)` bounds against `n_leaves`.
+#[inline]
+pub(crate) fn validate_receive_sender(
+    n_leaves: u32,
+    sender_leaf: u32,
+    own_leaf: Option<u32>,
+) -> Result<()> {
+    if sender_leaf >= n_leaves {
+        return Err(Error::NodeOutOfBounds);
+    }
+    if own_leaf == Some(sender_leaf) {
+        return Err(Error::OwnRatchetSkippedSlotForbidden);
+    }
+    Ok(())
+}
+
+/// Validate forward receive `generation >= current_generation` against `limits` and return
+/// `(next_gen, retain_from)` without overflow or `usize -> u32` truncation.
+#[inline]
+pub(crate) fn plan_forward_receive(
+    current_generation: u32,
+    generation: u32,
+    is_handshake: bool,
+    limits: RatchetLimits,
+) -> Result<(u32, u32)> {
+    let gap = generation
+        .checked_sub(current_generation)
+        .ok_or(Error::GenerationAlreadyConsumed)?;
+    let max_gap = if is_handshake {
+        limits.max_forward_handshake
+    } else {
+        limits.max_forward_app
+    };
+    if gap > max_gap {
+        return Err(Error::GenerationOutOfRange);
+    }
+    let next_gen = generation
+        .checked_add(1)
+        .ok_or(Error::GenerationOutOfRange)?;
+    let max_skip_u32 = u32::try_from(limits.max_skipped_keys).unwrap_or(u32::MAX);
+    let retain_from = generation.saturating_sub(max_skip_u32);
+    Ok((next_gen, retain_from))
+}
+
 /// Secret tree storing lazy intermediate node secrets and per-leaf handshake/application ratchets.
 #[derive(Clone)]
 pub struct SecretTree {
@@ -124,14 +201,8 @@ impl SecretTree {
         n_leaves: u32,
         limits: RatchetLimits,
     ) -> Result<Self> {
-        if n_leaves == 0 || n_leaves > tree_math::MAX_LEAVES {
-            return Err(Error::InvalidTreeSize);
-        }
-        if encryption_secret.len() != suite.hash_len() {
-            return Err(Error::InvalidKeyLength);
-        }
-        let width = tree_math::node_width(n_leaves)? as usize;
-        let root = tree_math::root(n_leaves)? as usize;
+        let (width, root) =
+            validate_secret_tree_params(suite, n_leaves, encryption_secret.len())?;
         let mut nodes = vec![None; width];
         nodes[root] = Some(encryption_secret);
         Ok(Self {
@@ -295,9 +366,7 @@ impl SecretTree {
             )?;
             (0u32, sec)
         };
-        let next_gen = generation
-            .checked_add(1)
-            .ok_or(Error::GenerationOutOfRange)?;
+        let next_gen = validate_send_generation(self.n_leaves, own_leaf, generation)?;
         let gk = ratchet_key_nonce::<P>(self.suite, cur_secret.as_slice(), generation)?;
         let next_secret = ratchet_next_secret::<P>(self.suite, cur_secret.as_slice(), generation)?;
         let plan = PendingSendAdvance {
@@ -342,9 +411,7 @@ impl SecretTree {
         };
         let ratchet = slot.as_mut().ok_or(Error::GenerationAlreadyConsumed)?;
         let generation = ratchet.generation;
-        let next_gen = generation
-            .checked_add(1)
-            .ok_or(Error::GenerationOutOfRange)?;
+        let next_gen = validate_send_generation(self.n_leaves, own_leaf, generation)?;
         let gk = ratchet_key_nonce::<P>(self.suite, ratchet.secret.as_slice(), generation)?;
         let next_secret = ratchet_next_secret::<P>(self.suite, ratchet.secret.as_slice(), generation)?;
         ratchet.secret = next_secret;
@@ -361,12 +428,7 @@ impl SecretTree {
         content_type: ContentType,
         generation: u32,
     ) -> Result<(GenerationKey, PendingRatchetAdvance)> {
-        if sender_leaf >= self.n_leaves {
-            return Err(Error::NodeOutOfBounds);
-        }
-        if own_leaf == Some(sender_leaf) {
-            return Err(Error::OwnRatchetSkippedSlotForbidden);
-        }
+        validate_receive_sender(self.n_leaves, sender_leaf, own_leaf)?;
         let is_handshake = !matches!(content_type, ContentType::Application);
 
         let base_ratchet_owned;
@@ -420,21 +482,10 @@ impl SecretTree {
             return Err(Error::GenerationAlreadyConsumed);
         }
 
-        let gap = generation - ratchet.generation;
-        let max_gap = if is_handshake {
-            self.limits.max_forward_handshake
-        } else {
-            self.limits.max_forward_app
-        };
-        if gap > max_gap {
-            return Err(Error::GenerationOutOfRange);
-        }
-        let next_gen = generation
-            .checked_add(1)
-            .ok_or(Error::GenerationOutOfRange)?;
+        let (next_gen, retain_from) =
+            plan_forward_receive(ratchet.generation, generation, is_handshake, self.limits)?;
 
         // Derive ONLY `(key, nonce)` for skipped generations (and retain at most tail `max_skipped_keys`)
-        let retain_from = generation.saturating_sub(self.limits.max_skipped_keys as u32);
         let mut cur_gen = ratchet.generation;
         let mut cur_sec = ratchet.secret.clone();
         let mut newly_skipped = Vec::new();

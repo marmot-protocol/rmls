@@ -1,0 +1,33 @@
+# Reusable cargo-mutants configuration for rmls security-critical modules.
+# Output goes under target/ (gitignored) so local campaigns never dirty the tree.
+
+output = "target/mutants"
+profile = "release"
+minimum_test_timeout = 30
+
+examine_globs = [
+    "src/commit/**",
+    "src/proposals.rs",
+    "src/group/incoming.rs",
+    "src/tree/**",
+    "src/extensions.rs",
+    "src/secret_tree.rs",
+]
+
+exclude_globs = [
+    "src/kani_proofs.rs",
+]
+
+# Restrict both build (`cargo test --no-run`) and test phases to the fast targeted suites
+# so each mutant skips recompiling slow scale/fuzz/vector harnesses.
+additional_cargo_args = [
+    "--lib",
+    "--test",
+    "audit_regressions",
+    "--test",
+    "audit_7model_regressions",
+    "--test",
+    "pq_vectors",
+    "--test",
+    "mutation_regressions",
+]

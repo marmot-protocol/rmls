@@ -5,7 +5,7 @@ use zeroize::Zeroize as _;
 
 use crate::codec::{Decode, Reader};
 use crate::commit::validate_incoming_proposal;
-use crate::crypto::{CryptoProvider, ct_eq};
+use crate::crypto::{CryptoProvider, ct_eq, ct_is_zero};
 use crate::extensions::{ExtensionSite, validate_extensions};
 use crate::hpke;
 use crate::key_schedule::ActiveEpochSecrets;
@@ -31,19 +31,19 @@ use super::{
     verify_snapshot_mac,
 };
 
-pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
-    bytes: &[u8],
-    storage_mac_key: &[u8; 32],
-    aad: &[u8],
+pub(crate) struct SnapshotHeader<'a> {
+    pub(crate) suite: CipherSuite,
+    pub(crate) group_id: &'a [u8],
+    pub(crate) epoch: u64,
+    pub(crate) revision: u64,
+    pub(crate) tlv_bytes: &'a [u8],
+}
+
+pub(crate) fn parse_snapshot_header<'a>(
+    payload: &'a [u8],
     expected_group_id: Option<&[u8]>,
     min_revision: u64,
-) -> Result<Box<SnapshotData>> {
-    if bytes.len() < 32 + 4 + 2 + 2 || bytes.len() > MAX_SNAPSHOT_BYTES {
-        return Err(Error::InvalidSnapshot);
-    }
-    let (payload, mac) = bytes.split_at(bytes.len() - 32);
-    verify_snapshot_mac::<P>(payload, mac, storage_mac_key, aad)?;
-
+) -> Result<SnapshotHeader<'a>> {
     let mut r = Reader::new(payload);
     let magic = r.read_fixed::<4>()?;
     if &magic != SNAPSHOT_MAGIC {
@@ -54,7 +54,7 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
         return Err(Error::InvalidSnapshot);
     }
     let suite = CipherSuite::decode(&mut r)?;
-    let hdr_group_id = r.read_opaque()?;
+    let hdr_group_id = r.read_opaque_slice()?;
     if hdr_group_id.is_empty() {
         return Err(Error::InvalidSnapshot);
     }
@@ -70,31 +70,26 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
         return Err(Error::SnapshotRevisionRollback);
     }
 
-    let mut tlv_sub = r.read_sub_reader_bounded(MAX_SNAPSHOT_BYTES)?;
+    let tlv_bytes = r.read_opaque_slice_bounded(MAX_SNAPSHOT_BYTES)?;
     r.finish()?;
+    Ok(SnapshotHeader {
+        suite,
+        group_id: hdr_group_id,
+        epoch: hdr_epoch,
+        revision,
+        tlv_bytes,
+    })
+}
 
-    let mut meta: Option<(u32, bool, bool, bool, RatchetLimits, usize)> = None;
-    let mut group_context: Option<GroupContext> = None;
-    let mut interim_transcript_hash: Option<Vec<u8>> = None;
-    let mut tree: Option<RatchetTree> = None;
-    let mut epoch_secrets: Option<ActiveEpochSecrets> = None;
-    let mut secret_tree_raw: Option<&[u8]> = None;
-    let mut sig_seed: Option<SecretArray<32>> = None;
-    let mut private_keys: Option<PrivateTreeKeys> = None;
-    let mut queue_raw: Option<&[u8]> = None;
-    let mut past_epochs_raw: Option<&[u8]> = None;
-    let mut suspended_reinit: Option<ReInitProposal> = None;
-    let mut pending_update_keys_raw: Option<&[u8]> = None;
-    let mut unknown_optional_tlvs: Vec<(u16, Vec<u8>)> = Vec::new();
-
-    let mut tlv_count = 0usize;
+pub(crate) fn parse_snapshot_tlv_frame(tlv_bytes: &[u8]) -> Result<Vec<(u16, &[u8])>> {
+    let mut tlv_sub = Reader::new(tlv_bytes);
+    let mut entries = Vec::new();
     let mut prev_crit_tag: Option<u16> = None;
     let mut prev_opt_tag: Option<u16> = None;
     let mut seen_optional = false;
 
     while !tlv_sub.is_empty() {
-        tlv_count += 1;
-        if tlv_count > MAX_EXTENSIONS {
+        if entries.len() >= MAX_EXTENSIONS {
             return Err(Error::LimitExceeded);
         }
         let tag = tlv_sub.read_u16()?;
@@ -110,41 +105,100 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
                 return Err(Error::NonCanonicalSnapshotSlot);
             }
             prev_crit_tag = Some(tag);
+        } else {
+            if tag == 0 {
+                return Err(Error::ZeroIdNotAllowed);
+            }
+            seen_optional = true;
+            if let Some(prev) = prev_opt_tag
+                && tag <= prev
+            {
+                return Err(Error::NonCanonicalSnapshotSlot);
+            }
+            prev_opt_tag = Some(tag);
+        }
+        entries.push((tag, val));
+    }
+    Ok(entries)
+}
+
+pub(crate) fn parse_snapshot_meta(
+    val: &[u8],
+) -> Result<(u32, bool, bool, bool, RatchetLimits, usize)> {
+    let mut mr = Reader::new(val);
+    let own_leaf = mr.read_u32()?;
+    let flags = mr.read_u8()?;
+    if (flags & !META_FLAGS_MASK) != 0 {
+        return Err(Error::InvalidSnapshot);
+    }
+    let suspended = (flags & META_FLAG_SUSPENDED) != 0;
+    let evicted = (flags & META_FLAG_EVICTED) != 0;
+    let allow_nmp = (flags & META_FLAG_ALLOW_NEW_MEMBER_PROPOSALS) != 0;
+    let max_forward_app = mr.read_u32()?;
+    let max_forward_handshake = mr.read_u32()?;
+    let max_skipped_keys = mr.read_u32()? as usize;
+    let max_past_epochs = mr.read_u32()? as usize;
+    mr.finish()?;
+    if max_skipped_keys > MAX_SKIPPED_KEYS_LIMIT
+        || max_past_epochs > MAX_PAST_EPOCHS_LIMIT
+        || max_forward_app > MAX_FORWARD_GAP_LIMIT
+        || max_forward_handshake > MAX_FORWARD_GAP_LIMIT
+    {
+        return Err(Error::InvalidSnapshot);
+    }
+    Ok((
+        own_leaf,
+        suspended,
+        evicted,
+        allow_nmp,
+        RatchetLimits {
+            max_forward_app,
+            max_forward_handshake,
+            max_skipped_keys,
+        },
+        max_past_epochs,
+    ))
+}
+
+pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
+    bytes: &[u8],
+    storage_mac_key: &[u8; 32],
+    aad: &[u8],
+    expected_group_id: Option<&[u8]>,
+    min_revision: u64,
+) -> Result<Box<SnapshotData>> {
+    if bytes.len() < 32 + 4 + 2 + 2 || bytes.len() > MAX_SNAPSHOT_BYTES {
+        return Err(Error::InvalidSnapshot);
+    }
+    let (payload, mac) = bytes.split_at(bytes.len() - 32);
+    verify_snapshot_mac::<P>(payload, mac, storage_mac_key, aad)?;
+
+    let hdr = parse_snapshot_header(payload, expected_group_id, min_revision)?;
+    let suite = hdr.suite;
+    let hdr_group_id = hdr.group_id;
+    let hdr_epoch = hdr.epoch;
+    let revision = hdr.revision;
+    let tlv_entries = parse_snapshot_tlv_frame(hdr.tlv_bytes)?;
+
+    let mut meta: Option<(u32, bool, bool, bool, RatchetLimits, usize)> = None;
+    let mut group_context: Option<GroupContext> = None;
+    let mut interim_transcript_hash: Option<Vec<u8>> = None;
+    let mut tree: Option<RatchetTree> = None;
+    let mut epoch_secrets: Option<ActiveEpochSecrets> = None;
+    let mut secret_tree_raw: Option<&[u8]> = None;
+    let mut sig_seed: Option<SecretArray<32>> = None;
+    let mut private_keys: Option<PrivateTreeKeys> = None;
+    let mut queue_raw: Option<&[u8]> = None;
+    let mut past_epochs_raw: Option<&[u8]> = None;
+    let mut suspended_reinit: Option<ReInitProposal> = None;
+    let mut pending_update_keys_raw: Option<&[u8]> = None;
+    let mut unknown_optional_tlvs: Vec<(u16, Vec<u8>)> = Vec::new();
+
+    for (tag, val) in tlv_entries {
+        if (tag & TLV_CRITICAL_BIT) != 0 {
             match tag {
                 TAG_META => {
-                    let mut mr = Reader::new(val);
-                    let own_leaf = mr.read_u32()?;
-                    let flags = mr.read_u8()?;
-                    if (flags & !META_FLAGS_MASK) != 0 {
-                        return Err(Error::InvalidSnapshot);
-                    }
-                    let suspended = (flags & META_FLAG_SUSPENDED) != 0;
-                    let evicted = (flags & META_FLAG_EVICTED) != 0;
-                    let allow_nmp = (flags & META_FLAG_ALLOW_NEW_MEMBER_PROPOSALS) != 0;
-                    let max_forward_app = mr.read_u32()?;
-                    let max_forward_handshake = mr.read_u32()?;
-                    let max_skipped_keys = mr.read_u32()? as usize;
-                    let max_past_epochs = mr.read_u32()? as usize;
-                    mr.finish()?;
-                    if max_skipped_keys > MAX_SKIPPED_KEYS_LIMIT
-                        || max_past_epochs > MAX_PAST_EPOCHS_LIMIT
-                        || max_forward_app > MAX_FORWARD_GAP_LIMIT
-                        || max_forward_handshake > MAX_FORWARD_GAP_LIMIT
-                    {
-                        return Err(Error::InvalidSnapshot);
-                    }
-                    meta = Some((
-                        own_leaf,
-                        suspended,
-                        evicted,
-                        allow_nmp,
-                        RatchetLimits {
-                            max_forward_app,
-                            max_forward_handshake,
-                            max_skipped_keys,
-                        },
-                        max_past_epochs,
-                    ));
+                    meta = Some(parse_snapshot_meta(val)?);
                 }
                 TAG_GROUP_CONTEXT => {
                     group_context = Some(GroupContext::from_bytes(val)?);
@@ -209,16 +263,6 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
                 unknown => return Err(Error::UnknownCriticalTlv(unknown)),
             }
         } else {
-            if tag == 0 {
-                return Err(Error::ZeroIdNotAllowed);
-            }
-            seen_optional = true;
-            if let Some(prev) = prev_opt_tag
-                && tag <= prev
-            {
-                return Err(Error::NonCanonicalSnapshotSlot);
-            }
-            prev_opt_tag = Some(tag);
             unknown_optional_tlvs.push((tag, val.to_vec()));
         }
     }
@@ -266,9 +310,7 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
     let private_keys = private_keys.ok_or(Error::InvalidSnapshot)?;
     let own_node = tree_math::leaf_to_node(own_leaf)?;
     if evicted {
-        if !private_keys.keys.is_empty()
-            || !sig_seed.as_array().iter().all(|&b| b == 0)
-        {
+        if !private_keys.keys.is_empty() || !ct_is_zero(sig_seed.as_array()) {
             return Err(Error::InvalidSnapshot);
         }
     } else {
@@ -303,16 +345,15 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
 
     let epoch_secrets = epoch_secrets.ok_or(Error::InvalidSnapshot)?;
     if evicted {
-        let all_zero = |s: &SecretBytes| s.as_slice().iter().all(|&b| b == 0);
-        if !all_zero(&epoch_secrets.sender_data_secret)
-            || !all_zero(&epoch_secrets.exporter_secret)
-            || !all_zero(&epoch_secrets.epoch_authenticator)
-            || !all_zero(&epoch_secrets.external_secret)
-            || !all_zero(&epoch_secrets.confirmation_key)
-            || !all_zero(&epoch_secrets.membership_key)
-            || !all_zero(&epoch_secrets.resumption_psk)
-            || !all_zero(&epoch_secrets.init_secret)
-        {
+        let all_zero = ct_is_zero(epoch_secrets.sender_data_secret.as_slice())
+            & ct_is_zero(epoch_secrets.exporter_secret.as_slice())
+            & ct_is_zero(epoch_secrets.epoch_authenticator.as_slice())
+            & ct_is_zero(epoch_secrets.external_secret.as_slice())
+            & ct_is_zero(epoch_secrets.confirmation_key.as_slice())
+            & ct_is_zero(epoch_secrets.membership_key.as_slice())
+            & ct_is_zero(epoch_secrets.resumption_psk.as_slice())
+            & ct_is_zero(epoch_secrets.init_secret.as_slice());
+        if !all_zero {
             return Err(Error::InvalidSnapshot);
         }
     }
