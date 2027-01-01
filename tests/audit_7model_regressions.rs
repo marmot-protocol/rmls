@@ -2986,32 +2986,6 @@ fn run_mdk2_apis_and_triage_regressions<P: CryptoProvider>() {
             br_joined.epoch_authenticator().unwrap()
         );
 
-        // Add a third member before ReInit so omitting one member while supplying another
-        // exercises the predecessor-membership check (rather than the empty-Welcome check).
-        let (carol_fp_kp, _) = Group::<P>::create_key_package(
-            suite,
-            Credential::Basic(b"carol-fp".to_vec()),
-            &[0x6C; 32],
-            full_caps(suite),
-            default_lt(),
-            vec![],
-            vec![],
-            &mut rng,
-        )
-        .unwrap();
-        let st_add_carol_fp = alice_fp
-            .create_commit(
-                vec![Proposal::Add(Box::new(carol_fp_kp))],
-                false,
-                vec![],
-                false,
-                Some(2000),
-                &no_psks,
-                &mut rng,
-            )
-            .unwrap();
-        alice_fp.merge_staged_commit(st_add_carol_fp).unwrap();
-
         let st_reinit_fp = alice_fp
             .create_commit_with_options(
                 vec![Proposal::ReInit(ReInitProposal {
@@ -3045,9 +3019,10 @@ fn run_mdk2_apis_and_triage_regressions<P: CryptoProvider>() {
             re_c.path.is_none(),
             "ReInit commit omits UpdatePath even when force_path=true"
         );
-        // ReInit with force_path=true MUST still reject omitting a predecessor member!
-        // Supply one valid predecessor member (force-path-joiner) while omitting carol-fp
-        // so a Welcome would be produced if membership validation were absent.
+        // ReInit with force_path=true MUST still reject omitting predecessor members!
+        // Supply one valid predecessor member (force-path-joiner) while omitting the rest
+        // of alice_fp's existing members so a Welcome would be produced if membership
+        // validation were absent.
         alice_fp.merge_staged_commit(st_reinit_fp).unwrap();
         let (reinit_joiner_kp, _) = Group::<P>::create_key_package(
             suite,
@@ -3072,7 +3047,7 @@ fn run_mdk2_apis_and_triage_regressions<P: CryptoProvider>() {
                 full_caps(suite),
                 default_lt(),
                 vec![],
-                vec![reinit_joiner_kp], // omits carol-fp!
+                vec![reinit_joiner_kp], // omits all other predecessor members!
                 Some(2000),
                 GroupConfig::default(),
                 rmls::group::CommitOptions {

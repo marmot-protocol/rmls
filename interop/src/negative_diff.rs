@@ -26,6 +26,7 @@ use rmls::proposals::{Commit, Proposal, ProposalOrRef, ReInitProposal};
 use rmls::secret_tree::apply_reuse_guard;
 use rmls::snapshot::{SnapshotData, decode_snapshot};
 use rmls::tree::RatchetTree;
+use rmls::tree_math;
 use rmls::types::{
     Capabilities, CipherSuite, Credential, Extension, GroupContext, GroupInfo, KeyPackage,
     LeafNode, LeafNodeSource, Lifetime, Node, ProtocolVersion, Sender, UpdatePath, WireFormat,
@@ -525,6 +526,50 @@ fn encode_tree_nodes(nodes: &[Option<Node>]) -> Vec<u8> {
     w.into_bytes()
 }
 
+/// Compute the RFC 9420 §7.8 root tree hash directly over raw `nodes` without running
+/// `RatchetTree::decode_wire` validation (which eagerly rejects invalid `unmerged_leaves`).
+fn raw_subtree_hash(cs: CipherSuite, nodes: &[Option<Node>], n_leaves: u32, x: u32) -> Vec<u8> {
+    if tree_math::is_leaf(x) {
+        let mut w = Writer::new();
+        w.write_u8(1);
+        w.write_u32(x / 2);
+        match nodes.get(x as usize).and_then(|o| o.as_ref()) {
+            Some(Node::Leaf(l)) => {
+                w.write_u8(1);
+                l.encode(&mut w).expect("encode leaf");
+            }
+            _ => w.write_u8(0),
+        }
+        RustCryptoProvider::hash(cs, w.as_slice())
+    } else {
+        let left_hash = raw_subtree_hash(cs, nodes, n_leaves, tree_math::left(x).expect("left"));
+        let right_hash = raw_subtree_hash(
+            cs,
+            nodes,
+            n_leaves,
+            tree_math::right(x, n_leaves).expect("right"),
+        );
+        let mut w = Writer::new();
+        w.write_u8(2);
+        match nodes.get(x as usize).and_then(|o| o.as_ref()) {
+            Some(Node::Parent(p)) => {
+                w.write_u8(1);
+                p.encode(&mut w).expect("encode parent");
+            }
+            _ => w.write_u8(0),
+        }
+        w.write_opaque(&left_hash).expect("left hash");
+        w.write_opaque(&right_hash).expect("right hash");
+        RustCryptoProvider::hash(cs, w.as_slice())
+    }
+}
+
+fn raw_tree_hash(cs: CipherSuite, nodes: &[Option<Node>]) -> Vec<u8> {
+    let n_leaves = ((nodes.len() as u32) / 2 + 1).next_power_of_two();
+    let root = tree_math::root(n_leaves).expect("root");
+    raw_subtree_hash(cs, nodes, n_leaves, root)
+}
+
 fn mutate_tree_in_group_info(
     cs: CipherSuite,
     gi_wire: &[u8],
@@ -552,13 +597,10 @@ fn mutate_tree_in_group_info(
         .collect();
     mutator(&mut nodes);
     let mutated_wire = encode_tree_nodes(&nodes);
-    rt_ext.extension_data = mutated_wire.clone();
+    rt_ext.extension_data = mutated_wire;
 
     if recompute_tree_hash {
-        let mut mutated_tree = RatchetTree::decode_wire(&mutated_wire).expect("re-decode tree");
-        gi.group_context.tree_hash = mutated_tree
-            .compute_and_cache_tree_hash::<RustCryptoProvider>(cs)
-            .expect("tree hash");
+        gi.group_context.tree_hash = raw_tree_hash(cs, &nodes);
     }
 
     let mut rng = NegRng(0x5160);
