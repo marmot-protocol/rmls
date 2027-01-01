@@ -14,8 +14,8 @@ use crate::types::{
 };
 
 use super::{
-    MAX_SNAPSHOT_BYTES, SNAPSHOT_VERSION, decode_snapshot_verified_with_aad,
-    decode_snapshot_with_aad, verify_snapshot_mac,
+    MAX_SNAPSHOT_BYTES, SNAPSHOT_VERSION, decode_snapshot_boxed_verified_with_aad,
+    decode_snapshot_boxed_with_aad, verify_snapshot_mac,
 };
 
 pub const STAGED_MAGIC: &[u8; 4] = b"RMSC";
@@ -281,7 +281,7 @@ impl<P: CryptoProvider> StagedCommit<P> {
         let next_group = r.read_option(|sr| {
             let snap_bytes = sr.read_opaque_slice_bounded(MAX_SNAPSHOT_BYTES)?;
             let d = if VERIFY_FULL {
-                decode_snapshot_verified_with_aad::<P>(
+                decode_snapshot_boxed_verified_with_aad::<P>(
                     snap_bytes,
                     storage_mac_key,
                     &inner_aad,
@@ -289,7 +289,7 @@ impl<P: CryptoProvider> StagedCommit<P> {
                     0,
                 )?
             } else {
-                decode_snapshot_with_aad::<P>(
+                decode_snapshot_boxed_with_aad::<P>(
                     snap_bytes,
                     storage_mac_key,
                     &inner_aad,
@@ -297,7 +297,7 @@ impl<P: CryptoProvider> StagedCommit<P> {
                     0,
                 )?
             };
-            Ok(Group::from_snapshot_data(d, padding_size))
+            Ok(Box::new(Group::from_snapshot_data(d, padding_size)))
         })?;
         r.finish()?;
 

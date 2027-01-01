@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::codec::{Decode, Encode, Reader, Writer};
 use crate::tree::RatchetTree;
+use crate::tree_math;
 use crate::types::{Error, MAX_TREE_NODES, Node, Result, SecretArray};
 
 /// Maximum ratchet-tree wire size (64 MiB — supports 4096 PQ leaves).
@@ -121,6 +122,23 @@ impl Decode for RatchetTree {
             let right_has_leaf = (half..n_leaves).any(|l| tree.nodes[(l * 2) as usize].is_some());
             if !right_has_leaf {
                 return Err(Error::EmptyRightHalfTree);
+            }
+        }
+        // Reject out-of-subtree, non-ascending, or blank unmerged_leaves at wire decode before
+        // resolution/subtree_hash ever run (bounds tree-wide unmerged entries to <= N log2 N).
+        for (idx, maybe_node) in tree.nodes.iter().enumerate() {
+            if let Some(Node::Parent(p)) = maybe_node.as_deref() {
+                let mut prev: Option<u32> = None;
+                for &u in &p.unmerged_leaves {
+                    if prev.is_some_and(|pr| u <= pr)
+                        || u >= n_leaves
+                        || tree.leaf(u).is_none()
+                        || !tree_math::leaf_in_subtree(u, idx as u32)?
+                    {
+                        return Err(Error::InvalidUnmergedLeaves);
+                    }
+                    prev = Some(u);
+                }
             }
         }
         Ok(tree)

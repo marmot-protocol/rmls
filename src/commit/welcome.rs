@@ -1,11 +1,16 @@
 //! RFC 9420 §12 KeyPackage, GroupInfo, and Welcome creation & verification.
 
+use std::collections::HashSet;
+
 use rand_core::CryptoRng;
 
 use crate::codec::{Decode, Encode, Reader, SecretWriter, Writer};
-use crate::crypto::{CryptoProvider, ct_eq, sign_with_label, verify_with_label};
+use crate::crypto::{
+    CryptoProvider, ExpandedSigKey, ct_eq, sign_with_label, sign_with_label_cached,
+    verify_with_label,
+};
 use crate::extensions::{
-    ExtensionSite, check_leaf_capabilities, check_leaf_supports_context, find_extension,
+    ContextRequirements, ExtensionSite, check_leaf_capabilities, find_extension,
     validate_extensions,
 };
 use crate::hpke;
@@ -114,6 +119,44 @@ pub fn validate_key_package<P: CryptoProvider>(
     gc_exts: &[Extension],
     now_secs: Option<u64>,
 ) -> Result<()> {
+    let ctx_reqs = ContextRequirements::parse(gc_exts)?;
+    validate_key_package_inner::<P>(suite, kp, &ctx_reqs, now_secs, false)
+}
+
+/// Verify only the cryptographic key validity and signatures of a `KeyPackage` (independent of GroupContext).
+pub(crate) fn verify_key_package_crypto<P: CryptoProvider>(
+    suite: CipherSuite,
+    kp: &KeyPackage,
+) -> Result<()> {
+    hpke::validate_public_key::<P>(suite, &kp.init_key)?;
+    hpke::validate_public_key::<P>(suite, &kp.leaf_node.encryption_key)?;
+    P::validate_sig_key(suite, &kp.leaf_node.signature_key)?;
+
+    let leaf_tbs = kp.leaf_node.encode_tbs(None, None)?;
+    verify_with_label::<P>(
+        suite,
+        &kp.leaf_node.signature_key,
+        b"LeafNodeTBS",
+        &leaf_tbs,
+        &kp.leaf_node.signature,
+    )?;
+    let kp_tbs = kp.encode_tbs()?;
+    verify_with_label::<P>(
+        suite,
+        &kp.leaf_node.signature_key,
+        b"KeyPackageTBS",
+        &kp_tbs,
+        &kp.signature,
+    )
+}
+
+pub(crate) fn validate_key_package_inner<P: CryptoProvider>(
+    suite: CipherSuite,
+    kp: &KeyPackage,
+    ctx_reqs: &ContextRequirements,
+    now_secs: Option<u64>,
+    skip_sig: bool,
+) -> Result<()> {
     if kp.version != ProtocolVersion::Mls10 || kp.cipher_suite != suite {
         return Err(Error::CipherSuiteMismatch);
     }
@@ -146,28 +189,10 @@ pub fn validate_key_package<P: CryptoProvider>(
             return Err(Error::UnsupportedExtension(ext.extension_type));
         }
     }
-    check_leaf_supports_context(gc_exts, &kp.leaf_node)?;
-
-    hpke::validate_public_key::<P>(suite, &kp.init_key)?;
-    hpke::validate_public_key::<P>(suite, &kp.leaf_node.encryption_key)?;
-    P::validate_sig_key(suite, &kp.leaf_node.signature_key)?;
-
-    let leaf_tbs = kp.leaf_node.encode_tbs(None, None)?;
-    verify_with_label::<P>(
-        suite,
-        &kp.leaf_node.signature_key,
-        b"LeafNodeTBS",
-        &leaf_tbs,
-        &kp.leaf_node.signature,
-    )?;
-    let kp_tbs = kp.encode_tbs()?;
-    verify_with_label::<P>(
-        suite,
-        &kp.leaf_node.signature_key,
-        b"KeyPackageTBS",
-        &kp_tbs,
-        &kp.signature,
-    )?;
+    ctx_reqs.check_leaf(&kp.leaf_node)?;
+    if !skip_sig {
+        verify_key_package_crypto::<P>(suite, kp)?;
+    }
     Ok(())
 }
 
@@ -196,6 +221,35 @@ pub fn make_group_info<P: CryptoProvider>(
     sig_seed: &[u8; 32],
     rng: &mut impl CryptoRng,
 ) -> Result<GroupInfo> {
+    make_group_info_cached::<P>(
+        suite,
+        group_context,
+        tree,
+        external_secret,
+        confirmation_tag,
+        signer_leaf,
+        include_tree,
+        include_external_pub,
+        None,
+        sig_seed,
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_group_info_cached<P: CryptoProvider>(
+    suite: CipherSuite,
+    group_context: &GroupContext,
+    tree: &RatchetTree,
+    external_secret: &[u8],
+    confirmation_tag: Vec<u8>,
+    signer_leaf: u32,
+    include_tree: bool,
+    include_external_pub: bool,
+    expanded_sig: Option<&ExpandedSigKey>,
+    sig_seed: &[u8; 32],
+    rng: &mut impl CryptoRng,
+) -> Result<GroupInfo> {
     let mut extensions = Vec::new();
     if include_tree {
         extensions.push(Extension {
@@ -220,7 +274,14 @@ pub fn make_group_info<P: CryptoProvider>(
         signature: Vec::new(),
     };
     let tbs = gi.encode_tbs()?;
-    gi.signature = sign_with_label::<P>(suite, sig_seed, b"GroupInfoTBS", &tbs, rng)?;
+    gi.signature = sign_with_label_cached::<P>(
+        suite,
+        expanded_sig,
+        sig_seed,
+        b"GroupInfoTBS",
+        &tbs,
+        rng,
+    )?;
     Ok(gi)
 }
 
@@ -343,11 +404,12 @@ pub fn process_welcome<P: CryptoProvider>(
         return Err(Error::InvalidWelcome);
     }
 
-    // RFC 9420 §12.4.3.1: check PSK nonce lengths, no duplicates, and at most one Reinit/Branch PSK
+    // RFC 9420 §12.4.3.1: check PSK nonce lengths, no duplicates (O(K·L)), and at most one Reinit/Branch PSK
     let mut psk_pairs = Vec::with_capacity(gs.psks.len());
+    let mut seen_psks: HashSet<&PreSharedKeyId> = HashSet::with_capacity(gs.psks.len());
     let mut resumption_init_count = 0usize;
-    for (i, pid) in gs.psks.iter().enumerate() {
-        if pid.psk_nonce.len() != suite.hash_len() || gs.psks[..i].contains(pid) {
+    for pid in &gs.psks {
+        if pid.psk_nonce.len() != suite.hash_len() || !seen_psks.insert(pid) {
             return Err(Error::InvalidWelcome);
         }
         if let Psk::Resumption {

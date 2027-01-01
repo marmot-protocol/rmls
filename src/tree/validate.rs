@@ -33,10 +33,18 @@ impl RatchetTree {
             match maybe_node.as_deref() {
                 Some(Node::Leaf(_)) if !expect_leaf => return Err(Error::InvalidLeafNode),
                 Some(Node::Parent(_)) if expect_leaf => return Err(Error::InvalidLeafNode),
-                Some(Node::Parent(p))
-                    if p.unmerged_leaves.windows(2).any(|w| w[1] <= w[0]) =>
-                {
-                    return Err(Error::InvalidUnmergedLeaves);
+                Some(Node::Parent(p)) => {
+                    let mut prev: Option<u32> = None;
+                    for &u in &p.unmerged_leaves {
+                        if prev.is_some_and(|pr| u <= pr)
+                            || u >= n_leaves
+                            || self.leaf(u).is_none()
+                            || !tree_math::leaf_in_subtree(u, idx as u32)?
+                        {
+                            return Err(Error::InvalidUnmergedLeaves);
+                        }
+                        prev = Some(u);
+                    }
                 }
                 _ => {}
             }
@@ -89,23 +97,7 @@ impl RatchetTree {
 
     /// Validate structural integrity, parent hashes, unmerged leaves, key uniqueness, and signatures.
     pub fn validate<P: CryptoProvider>(&self, suite: CipherSuite, group_id: &[u8]) -> Result<()> {
-        let len = self.nodes.len();
-        if len == 0 || len > MAX_TREE_NODES || len.is_multiple_of(2) {
-            return Err(Error::InvalidTreeSize);
-        }
-        let n_leaves = self.n_leaves();
-        if !n_leaves.is_power_of_two() {
-            return Err(Error::InvalidTreeSize);
-        }
-        if n_leaves > 1 {
-            let half = n_leaves / 2;
-            let right_has_leaf = (half..n_leaves).any(|l| self.nodes[(l * 2) as usize].is_some());
-            if !right_has_leaf {
-                return Err(Error::EmptyRightHalfTree);
-            }
-        }
-
-        self.check_unique_keys()?;
+        self.validate_structure()?;
         let root_idx = self.root()?;
 
         for (idx, maybe_node) in self.nodes.iter().enumerate() {
@@ -184,7 +176,7 @@ impl RatchetTree {
             let mut cur = tree_math::parent(tree_math::leaf_to_node(u)?, n_leaves)?;
             while cur != node_idx {
                 if let Some(Node::Parent(mid)) = self.nodes[cur as usize].as_deref()
-                    && !mid.unmerged_leaves.contains(&u)
+                    && mid.unmerged_leaves.binary_search(&u).is_err()
                 {
                     return Err(Error::InvalidUnmergedLeaves);
                 }
@@ -200,7 +192,9 @@ impl RatchetTree {
             let mut candidate: Option<u32> = None;
             let mut ambiguous = false;
             for rnode in res {
-                if tree_math::is_leaf(rnode) && parent.unmerged_leaves.contains(&(rnode / 2)) {
+                if tree_math::is_leaf(rnode)
+                    && parent.unmerged_leaves.binary_search(&(rnode / 2)).is_ok()
+                {
                     continue;
                 }
                 if candidate.is_some() {

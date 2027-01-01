@@ -3,9 +3,12 @@
 //! pending proposals are cleanly skipped and reported in `skipped_proposal_refs` instead of
 //! deadlocking `create_commit`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
-use crate::commit::{AppliedProposals, apply_commit_proposals};
+use crate::commit::{
+    AppliedProposals, apply_commit_proposals, apply_commit_proposals_inner,
+    verify_key_package_crypto, verify_update_leaf_crypto,
+};
 use crate::crypto::CryptoProvider;
 use crate::extensions::{
     AppComponentProcessor, AppDataUpdateOp, COMP_APP_COMPONENTS, COMP_SAFE_AAD, ExtensionSite,
@@ -373,15 +376,45 @@ pub(crate) fn select_and_apply_commit_proposals<P: CryptoProvider>(
             // (e.g., an inline AppDataUpdate requires a component not supported by a peer whose
             // pending Remove is in `other_pending`, or depends on a pending declaration update),
             // seed with pending Removes + declaration AppDataUpdates first (F-19)!
+            // Pre-verify cryptographic signatures of all candidate Add/Update proposals ONCE
+            // before entering the greedy fallback (eliminates O(P^2) ML-DSA-44 DoS!).
+            for p in &effective_inline {
+                if let Proposal::Add(kp) = p {
+                    verify_key_package_crypto::<P>(suite, kp)?;
+                }
+            }
+            let mut verified_refs: HashSet<&[u8]> =
+                HashSet::with_capacity(selected_pending.len());
+            let mut filtered_pending: Vec<&PendingProposal> =
+                Vec::with_capacity(selected_pending.len());
+            for p in selected_pending {
+                let crypto_ok = match (&p.proposal, p.sender) {
+                    (Proposal::Add(kp), _) => verify_key_package_crypto::<P>(suite, kp).is_ok(),
+                    (Proposal::Update(leaf), Sender::Member(l)) => {
+                        verify_update_leaf_crypto::<P>(suite, &group_context.group_id, l, leaf)
+                            .is_ok()
+                    }
+                    _ => true,
+                };
+                if crypto_ok {
+                    if matches!(p.proposal, Proposal::Add(_) | Proposal::Update(_)) {
+                        verified_refs.insert(p.reference.as_slice());
+                    }
+                    filtered_pending.push(p);
+                } else {
+                    skipped_proposal_refs.push(p.reference.clone());
+                }
+            }
+
             let (selected_srs, mut other_pending): (Vec<&PendingProposal>, Vec<&PendingProposal>) =
-                selected_pending
+                filtered_pending
                     .into_iter()
                     .partition(|p| matches!(p.proposal, Proposal::SelfRemove));
             other_pending.sort_by_key(|p| proposal_priority(&p.proposal));
 
             let try_apply = |kept: &[&PendingProposal]| -> Result<AppliedProposals> {
                 let list = build_list(kept, &effective_inline);
-                let ap = apply_commit_proposals::<P>(
+                let ap = apply_commit_proposals_inner::<P>(
                     suite,
                     group_context,
                     tree,
@@ -391,6 +424,8 @@ pub(crate) fn select_and_apply_commit_proposals<P: CryptoProvider>(
                     &list,
                     now_secs,
                     processor,
+                    Some(&verified_refs),
+                    true,
                 )?;
                 check_psks_available(&ap.psks, psk_lookup)?;
                 Ok(ap)
@@ -482,18 +517,71 @@ pub(crate) fn select_and_apply_commit_proposals<P: CryptoProvider>(
                 }
             };
 
-            for cand in remaining {
-                kept.push(cand);
-                match try_apply(&kept) {
-                    Ok(ap) => cur_applied = ap,
-                    Err(_) => {
-                        kept.pop();
-                        skipped_proposal_refs.push(cand.reference.clone());
+            // Left-to-right greedy admission; contiguous anti-monotonic Add / PreSharedKey runs
+            // use batch bisection (exact same left-to-right precedence in O(B log P) calls).
+            let mut idx = 0usize;
+            while idx < remaining.len() {
+                let is_add = matches!(remaining[idx].proposal, Proposal::Add(_));
+                let is_psk = matches!(remaining[idx].proposal, Proposal::PreSharedKey(_));
+                if is_add || is_psk {
+                    let start = idx;
+                    while idx < remaining.len()
+                        && ((is_add && matches!(remaining[idx].proposal, Proposal::Add(_)))
+                            || (is_psk
+                                && matches!(remaining[idx].proposal, Proposal::PreSharedKey(_))))
+                    {
+                        idx += 1;
                     }
+                    accept_monotonic_run(
+                        &remaining[start..idx],
+                        &mut kept,
+                        &mut cur_applied,
+                        &mut skipped_proposal_refs,
+                        &try_apply,
+                    );
+                } else {
+                    let cand = remaining[idx];
+                    kept.push(cand);
+                    match try_apply(&kept) {
+                        Ok(ap) => cur_applied = ap,
+                        Err(_) => {
+                            kept.pop();
+                            skipped_proposal_refs.push(cand.reference.clone());
+                        }
+                    }
+                    idx += 1;
                 }
             }
             let final_list = build_list(&kept, &effective_inline);
             Ok((final_list, cur_applied, skipped_proposal_refs))
         }
     }
+}
+
+/// Admit anti-monotonic proposals (`Add` or `PreSharedKey`) in exact left-to-right greedy order
+/// using divide-and-conquer batch probing (`O(B log P)` `apply` calls for `B` rejected items).
+fn accept_monotonic_run<'a>(
+    slice: &[&'a PendingProposal],
+    kept: &mut Vec<&'a PendingProposal>,
+    cur_applied: &mut AppliedProposals,
+    skipped: &mut Vec<Vec<u8>>,
+    try_apply: &dyn Fn(&[&PendingProposal]) -> Result<AppliedProposals>,
+) {
+    if slice.is_empty() {
+        return;
+    }
+    let base_len = kept.len();
+    kept.extend_from_slice(slice);
+    if let Ok(ap) = try_apply(kept) {
+        *cur_applied = ap;
+        return;
+    }
+    kept.truncate(base_len);
+    if slice.len() == 1 {
+        skipped.push(slice[0].reference.clone());
+        return;
+    }
+    let mid = slice.len() / 2;
+    accept_monotonic_run(&slice[..mid], kept, cur_applied, skipped, try_apply);
+    accept_monotonic_run(&slice[mid..], kept, cur_applied, skipped, try_apply);
 }

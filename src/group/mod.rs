@@ -16,7 +16,7 @@ use rand_core::CryptoRng;
 
 use crate::codec::{Decode, Encode};
 use crate::commit::{
-    KeyPackageSecrets, create_key_package, make_group_info, process_welcome,
+    KeyPackageSecrets, create_key_package, make_group_info_cached, process_welcome,
 };
 use crate::crypto::{CryptoProvider, ExpandedSigKey, sign_with_label};
 use crate::extensions::{
@@ -31,8 +31,8 @@ use crate::proposals::{PendingProposal, Proposal, ProposalQueue, ReInitProposal}
 use crate::secret_tree::{RatchetLimits, SecretTree};
 use crate::snapshot::{
     MAX_FORWARD_GAP_LIMIT, MAX_PAST_EPOCHS_LIMIT, MAX_SKIPPED_KEYS_LIMIT, PastEpochMember,
-    PastEpochState, SnapshotData, SnapshotView, decode_snapshot_verified_with_aad,
-    decode_snapshot_with_aad, encode_snapshot_view_with_aad,
+    PastEpochState, SnapshotData, SnapshotView, decode_snapshot_boxed_verified_with_aad,
+    decode_snapshot_boxed_with_aad, encode_snapshot_view_with_aad,
 };
 use crate::tree::{PrivateTreeKeys, RatchetTree};
 use crate::types::{
@@ -130,7 +130,7 @@ pub struct StagedCommit<P: CryptoProvider> {
     pub(crate) base_epoch: u64,
     pub(crate) base_tree_hash: Vec<u8>,
     pub(crate) base_interim_transcript_hash: Vec<u8>,
-    pub(crate) next_group: Option<Group<P>>,
+    pub(crate) next_group: Option<Box<Group<P>>>,
 }
 
 impl<P: CryptoProvider> StagedCommit<P> {
@@ -553,7 +553,7 @@ impl<P: CryptoProvider> Group<P> {
             self.epoch_secrets.confirmation_key.as_slice(),
             &self.group_context.confirmed_transcript_hash,
         )?;
-        let gi = make_group_info::<P>(
+        let gi = make_group_info_cached::<P>(
             self.suite,
             &self.group_context,
             &self.tree,
@@ -562,6 +562,7 @@ impl<P: CryptoProvider> Group<P> {
             self.own_leaf,
             include_tree,
             include_external_pub,
+            self.expanded_sig_key(),
             self.sig_seed.as_array(),
             rng,
         )?;
@@ -695,7 +696,8 @@ impl<P: CryptoProvider> Group<P> {
         }
     }
 
-    pub(crate) fn from_snapshot_data(d: SnapshotData, padding_size: usize) -> Self {
+    pub(crate) fn from_snapshot_data(d: Box<SnapshotData>, padding_size: usize) -> Self {
+        let d = *d;
         let gc_bytes: Arc<[u8]> = Arc::from(d.group_context.to_bytes().unwrap_or_default());
         Self {
             suite: d.suite,
@@ -748,7 +750,13 @@ impl<P: CryptoProvider> Group<P> {
         min_revision: u64,
         padding_size: usize,
     ) -> Result<Self> {
-        let d = decode_snapshot_with_aad::<P>(bytes, storage_mac_key, aad, expected_group_id, min_revision)?;
+        let d = decode_snapshot_boxed_with_aad::<P>(
+            bytes,
+            storage_mac_key,
+            aad,
+            expected_group_id,
+            min_revision,
+        )?;
         Ok(Self::from_snapshot_data(d, padding_size))
     }
 
@@ -774,7 +782,13 @@ impl<P: CryptoProvider> Group<P> {
         min_revision: u64,
         padding_size: usize,
     ) -> Result<Self> {
-        let d = decode_snapshot_verified_with_aad::<P>(bytes, storage_mac_key, aad, expected_group_id, min_revision)?;
+        let d = decode_snapshot_boxed_verified_with_aad::<P>(
+            bytes,
+            storage_mac_key,
+            aad,
+            expected_group_id,
+            min_revision,
+        )?;
         Ok(Self::from_snapshot_data(d, padding_size))
     }
 

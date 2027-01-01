@@ -565,6 +565,11 @@ pub fn mldsa44_sign_with_context(
     Ok(sig.encode().to_vec())
 }
 
+#[inline(never)]
+fn decode_mldsa44_sig(sig_arr: &[u8; 2420]) -> Option<Box<MlDsaSig<MlDsa44>>> {
+    MlDsaSig::<MlDsa44>::decode(sig_arr.into()).map(Box::new)
+}
+
 /// Verify a 2,420-byte FIPS 204 ML-DSA-44 signature over `(msg, ctx)` against a 1,312-byte
 /// public verifying key `pk` (`ctx.len() <= 255`).
 /// Returns `Error::LimitExceeded` if `ctx.len() > MLDSA44_MAX_CONTEXT_LEN`.
@@ -576,7 +581,7 @@ pub fn mldsa44_verify_with_context(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]
     let pk_arr: &[u8; 1312] = pk.try_into().map_err(|_| Error::InvalidPublicKey)?;
     let sig_arr: &[u8; 2420] = sig.try_into().map_err(|_| Error::InvalidSignature)?;
     let vk = Box::new(MlDsaVk::<MlDsa44>::decode(pk_arr.into()));
-    let decoded_sig = MlDsaSig::<MlDsa44>::decode(sig_arr.into()).ok_or(Error::InvalidSignature)?;
+    let decoded_sig = decode_mldsa44_sig(sig_arr).ok_or(Error::InvalidSignature)?;
     if vk.verify_with_context(msg, ctx, &decoded_sig) {
         Ok(())
     } else {

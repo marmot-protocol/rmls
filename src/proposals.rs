@@ -384,6 +384,9 @@ pub struct ProposalQueue {
     /// Pending local `propose_update` private HPKE keys `(ProposalRef, Box<leaf_sk>)`,
     /// sorted strictly ascending by `ProposalRef` bytes.
     pub pending_update_keys: Vec<(Vec<u8>, Box<crate::types::SecretArray<32>>)>,
+    /// Cached encoded-byte sum of `self.pending` when `cached_len == self.pending.len()`.
+    encoded_bytes: usize,
+    cached_len: usize,
 }
 
 impl core::fmt::Debug for ProposalQueue {
@@ -410,7 +413,17 @@ impl ProposalQueue {
         self.pending.is_empty()
     }
 
+    fn item_encoded_bytes(item: &PendingProposal) -> Result<usize> {
+        Ok(Writer::encoded_len(&item.proposal)?
+            .saturating_add(item.reference.len())
+            .saturating_add(16))
+    }
+
     pub fn check_can_add(&self, item: &PendingProposal) -> Result<()> {
+        self.check_can_add_bytes(item).map(|_| ())
+    }
+
+    pub(crate) fn check_can_add_bytes(&self, item: &PendingProposal) -> Result<usize> {
         if self.pending.iter().any(|p| p.reference == item.reference) {
             return Err(Error::DuplicateProposal);
         }
@@ -425,30 +438,39 @@ impl ProposalQueue {
         if sender_count >= MAX_PENDING_PER_SENDER {
             return Err(Error::LimitExceeded);
         }
-        let new_bytes = Writer::encoded_len(&item.proposal)?
-            .saturating_add(item.reference.len())
-            .saturating_add(16);
-        let mut cur_bytes = 0usize;
-        for p in &self.pending {
-            let plen = Writer::encoded_len(&p.proposal)?;
-            cur_bytes = cur_bytes
-                .saturating_add(plen)
-                .saturating_add(p.reference.len())
-                .saturating_add(16);
-        }
+        let new_bytes = Self::item_encoded_bytes(item)?;
+        let cur_bytes = if self.cached_len == self.pending.len() {
+            self.encoded_bytes
+        } else {
+            let mut sum = 0usize;
+            for p in &self.pending {
+                sum = sum.saturating_add(Self::item_encoded_bytes(p)?);
+            }
+            sum
+        };
         if cur_bytes.saturating_add(new_bytes) > MAX_PENDING_BYTES {
             return Err(Error::LimitExceeded);
         }
-        Ok(())
+        Ok(new_bytes)
     }
 
     pub(crate) fn push_checked(&mut self, item: PendingProposal) {
+        let add_bytes = Self::item_encoded_bytes(&item).unwrap_or(0);
+        self.push_checked_with_bytes(item, add_bytes);
+    }
+
+    pub(crate) fn push_checked_with_bytes(&mut self, item: PendingProposal, add_bytes: usize) {
+        let prev_len = self.pending.len();
         self.pending.push(item);
+        if self.cached_len == prev_len {
+            self.encoded_bytes = self.encoded_bytes.saturating_add(add_bytes);
+            self.cached_len = self.pending.len();
+        }
     }
 
     pub fn add(&mut self, item: PendingProposal) -> Result<()> {
-        self.check_can_add(&item)?;
-        self.pending.push(item);
+        let add_bytes = self.check_can_add_bytes(&item)?;
+        self.push_checked_with_bytes(item, add_bytes);
         Ok(())
     }
 
@@ -519,15 +541,33 @@ impl ProposalQueue {
     /// `pending_update_keys` until the epoch advances so an already-sent Update echoed by the DS
     /// and committed by a peer still installs its private key cleanly).
     pub fn drop_by_ref(&mut self, reference: &[u8]) -> bool {
-        let before = self.pending.len();
-        self.pending.retain(|p| p.reference != reference);
-        self.pending.len() != before
+        let sync = self.cached_len == self.pending.len();
+        let mut removed = false;
+        let mut idx = 0;
+        while idx < self.pending.len() {
+            if self.pending[idx].reference == reference {
+                let item = self.pending.remove(idx);
+                if sync {
+                    let b = Self::item_encoded_bytes(&item).unwrap_or(0);
+                    self.encoded_bytes = self.encoded_bytes.saturating_sub(b);
+                }
+                removed = true;
+            } else {
+                idx += 1;
+            }
+        }
+        if sync {
+            self.cached_len = self.pending.len();
+        }
+        removed
     }
 
     /// Clear all queued proposals (preserves `own_self_remove` and `pending_update_keys` until
     /// epoch advance).
     pub fn clear_pending(&mut self) {
         self.pending.clear();
+        self.encoded_bytes = 0;
+        self.cached_len = 0;
     }
 
     /// Reset completely on epoch advance.
@@ -535,6 +575,8 @@ impl ProposalQueue {
         self.pending.clear();
         self.own_self_remove = None;
         self.pending_update_keys.clear();
+        self.encoded_bytes = 0;
+        self.cached_len = 0;
     }
 
     /// Resolve a `ProposalRef` from queued proposals OR the retained epoch-bound `own_self_remove`.

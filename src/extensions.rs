@@ -5,7 +5,9 @@
 //!   AppDataUpdate, and AppEphemeral.
 //! - `AppAck` (5) and `content_media_types` (3) syntax validation at ALL extension sites.
 
-use crate::codec::{Decode, Encode, Reader, Writer};
+use std::collections::BTreeMap;
+
+use crate::codec::{DEFAULT_MAX_OPAQUE, Decode, Encode, Reader, Writer, opaque_wire_len};
 use crate::types::{
     Error, Extension, KeyPackage, LeafNode, MAX_CAPABILITIES, MAX_EXTENSIONS, RequiredCapabilities,
     Result, is_component_grease, is_rfc9420_grease,
@@ -369,8 +371,30 @@ pub fn validate_extensions(exts: &[Extension], site: ExtensionSite) -> Result<()
     if exts.len() > MAX_EXTENSIONS {
         return Err(Error::LimitExceeded);
     }
+    let max_total = if site == ExtensionSite::GroupInfo {
+        crate::tree::MAX_TREE_WIRE_BYTES
+    } else {
+        DEFAULT_MAX_OPAQUE
+    };
+    let mut total_encoded = 0usize;
     let allow_grease = is_grease_allowed_site(site);
     for (i, ext) in exts.iter().enumerate() {
+        let max_item = if site == ExtensionSite::GroupInfo
+            && ext.extension_type == Extension::RATCHET_TREE
+        {
+            crate::tree::MAX_TREE_WIRE_BYTES
+        } else {
+            DEFAULT_MAX_OPAQUE
+        };
+        if ext.extension_data.len() > max_item {
+            return Err(Error::LimitExceeded);
+        }
+        total_encoded = total_encoded
+            .saturating_add(2)
+            .saturating_add(opaque_wire_len(ext.extension_data.len()));
+        if total_encoded > max_total {
+            return Err(Error::LimitExceeded);
+        }
         if ext.extension_type == 0 {
             return Err(Error::ZeroIdNotAllowed);
         }
@@ -456,13 +480,113 @@ pub fn key_package_is_last_resort(kp: &KeyPackage) -> Result<bool> {
     Ok(false)
 }
 
-/// Whether `SafeAAD` framing (component 2 in `GroupContext` ext 6) is active.
+struct DictBuiltins<'a> {
+    app_components: Option<&'a [u8]>,
+    safe_aad: Option<&'a [u8]>,
+}
+
+/// Zero-copy scan of a wire `AppDataDictionary` (extension 6), returning borrowed slices for
+/// `COMP_APP_COMPONENTS` (1) and `COMP_SAFE_AAD` (2) while validating strict ascending IDs and
+/// item count without cloning arbitrary component payloads.
+fn scan_dictionary_builtin_slices(
+    bytes: &[u8],
+    site: ExtensionSite,
+) -> Result<DictBuiltins<'_>> {
+    let mut r = Reader::new(bytes);
+    let mut sub = r.read_sub_reader()?;
+    r.finish()?;
+    let allow_grease = is_grease_allowed_site(site);
+    let mut prev: Option<u16> = None;
+    let mut count = 0usize;
+    let mut app_components = None;
+    let mut safe_aad = None;
+    while !sub.is_empty() {
+        count += 1;
+        if count > MAX_EXTENSIONS {
+            return Err(Error::LimitExceeded);
+        }
+        let cid = sub.read_u16()?;
+        let data = sub.read_opaque_slice()?;
+        if cid == 0 {
+            return Err(Error::ZeroIdNotAllowed);
+        }
+        if !allow_grease && is_component_grease(cid) {
+            return Err(Error::GreaseNotAllowed(cid));
+        }
+        if prev.is_some_and(|p| cid <= p) {
+            return Err(Error::InvalidExtension);
+        }
+        prev = Some(cid);
+        if cid == COMP_APP_COMPONENTS {
+            app_components = Some(data);
+        } else if cid == COMP_SAFE_AAD {
+            safe_aad = Some(data);
+        }
+    }
+    Ok(DictBuiltins {
+        app_components,
+        safe_aad,
+    })
+}
+
+/// Zero-copy membership test for a component ID inside an already-validated `GroupContext` dictionary.
+pub(crate) fn dictionary_contains_component(gc_exts: &[Extension], target_id: u16) -> Result<bool> {
+    let Some(dict_bytes) = find_extension(gc_exts, Extension::APP_DATA_DICTIONARY) else {
+        return Ok(false);
+    };
+    let mut r = Reader::new(dict_bytes);
+    let mut sub = r.read_sub_reader()?;
+    r.finish()?;
+    while !sub.is_empty() {
+        let cid = sub.read_u16()?;
+        let _ = sub.read_opaque_slice()?;
+        if cid == target_id {
+            return Ok(true);
+        }
+        if cid > target_id {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `SafeAAD` framing (component 2 in `GroupContext` ext 6) is active (zero-copy).
 pub fn safe_aad_enabled(gc_exts: &[Extension]) -> Result<bool> {
     let Some(dict_bytes) = find_extension(gc_exts, Extension::APP_DATA_DICTIONARY) else {
         return Ok(false);
     };
-    let dict = decode_dictionary(dict_bytes, ExtensionSite::GroupContext)?;
-    Ok(dict.iter().any(|c| c.component_id == COMP_SAFE_AAD))
+    let builtins = scan_dictionary_builtin_slices(dict_bytes, ExtensionSite::GroupContext)?;
+    Ok(builtins.safe_aad.is_some())
+}
+
+/// Fast `O(1)` zero-copy `SafeAAD` check on an already-validated `GroupContext` extension list.
+pub(crate) fn validate_message_aad_fast(gc_exts: &[Extension], aad: &[u8]) -> Result<()> {
+    if dictionary_contains_component(gc_exts, COMP_SAFE_AAD)? {
+        validate_safe_aad_bytes(aad)?;
+    }
+    Ok(())
+}
+
+fn validate_safe_aad_bytes(bytes: &[u8]) -> Result<()> {
+    let mut r = Reader::new(bytes);
+    let mut sub = r.read_sub_reader().map_err(|_| Error::InvalidSafeAad)?;
+    r.finish().map_err(|_| Error::InvalidSafeAad)?;
+    let mut prev: Option<u16> = None;
+    let mut count = 0usize;
+    while !sub.is_empty() {
+        count += 1;
+        if count > MAX_EXTENSIONS {
+            return Err(Error::InvalidSafeAad);
+        }
+        let cid = sub.read_u16().map_err(|_| Error::InvalidSafeAad)?;
+        let _ = sub.read_opaque_slice().map_err(|_| Error::InvalidSafeAad)?;
+        reject_zero_or_component_grease(cid).map_err(|_| Error::InvalidSafeAad)?;
+        if prev.is_some_and(|p| cid <= p) {
+            return Err(Error::InvalidSafeAad);
+        }
+        prev = Some(cid);
+    }
+    Ok(())
 }
 
 /// Return the canonical empty AAD bytes for the given `GroupContext` extensions:
@@ -511,7 +635,7 @@ pub fn decode_safe_aad(bytes: &[u8]) -> Result<Vec<ComponentData>> {
 /// Enforce `SafeAAD` framing on message `authenticated_data` when negotiated in `gc_exts`.
 pub fn validate_message_aad(gc_exts: &[Extension], aad: &[u8]) -> Result<()> {
     if safe_aad_enabled(gc_exts)? {
-        let _ = decode_safe_aad(aad)?;
+        validate_safe_aad_bytes(aad)?;
     }
     Ok(())
 }
@@ -545,103 +669,120 @@ pub fn check_leaf_capabilities(suite: crate::types::CipherSuite, leaf: &LeafNode
     Ok(())
 }
 
-/// Check that a `LeafNode` satisfies all `RequiredCapabilities` (RFC 9420 §11.1),
-/// non-default GroupContext extensions, and draft-11 §5 `RequiredComponent` requirements.
-pub fn check_leaf_supports_context(gc_exts: &[Extension], leaf: &LeafNode) -> Result<()> {
-    // 0. Non-default extensions in GroupContext must be advertised in LeafNode.capabilities
-    for ext in gc_exts {
-        if ext.extension_type > 5 && !leaf.capabilities.extensions.contains(&ext.extension_type) {
-            return Err(Error::UnsupportedExtension(ext.extension_type));
+/// Pre-parsed GroupContext extension/capability/component requirements (hoisted outside leaf loops).
+pub(crate) struct ContextRequirements {
+    non_default_exts: Vec<u16>,
+    req_caps: Option<RequiredCapabilities>,
+    req_comps: Vec<u16>,
+    req_safe_aad: Vec<u16>,
+}
+
+impl ContextRequirements {
+    pub(crate) fn parse(gc_exts: &[Extension]) -> Result<Self> {
+        let non_default_exts = gc_exts
+            .iter()
+            .filter_map(|e| (e.extension_type > 5).then_some(e.extension_type))
+            .collect();
+        let req_caps = find_extension(gc_exts, Extension::REQUIRED_CAPABILITIES)
+            .map(RequiredCapabilities::from_bytes)
+            .transpose()?;
+        let mut req_comps = Vec::new();
+        let mut req_safe_aad = Vec::new();
+        if let Some(gc_dict_bytes) = find_extension(gc_exts, Extension::APP_DATA_DICTIONARY) {
+            let builtins =
+                scan_dictionary_builtin_slices(gc_dict_bytes, ExtensionSite::GroupContext)?;
+            // Draft-11 §5: support for app_components (1) and safe_aad (2) is implied by
+            // app_data_dictionary extension support; entries for either in a list are ignored.
+            if let Some(raw) = builtins.app_components {
+                for id in decode_component_list(raw, false)? {
+                    if !matches!(id, COMP_APP_COMPONENTS | COMP_SAFE_AAD) {
+                        req_comps.push(id);
+                    }
+                }
+            }
+            if let Some(raw) = builtins.safe_aad {
+                for id in decode_component_list(raw, false)? {
+                    if !matches!(id, COMP_APP_COMPONENTS | COMP_SAFE_AAD) {
+                        req_safe_aad.push(id);
+                    }
+                }
+            }
         }
+        Ok(Self {
+            non_default_exts,
+            req_caps,
+            req_comps,
+            req_safe_aad,
+        })
     }
 
-    // 1. RFC 9420 RequiredCapabilities
-    if let Some(req_bytes) = find_extension(gc_exts, Extension::REQUIRED_CAPABILITIES) {
-        let req = RequiredCapabilities::from_bytes(req_bytes)?;
-        for &ext_id in &req.extension_types {
-            if ext_id > 5 && !leaf.capabilities.extensions.contains(&ext_id) {
+    pub(crate) fn check_leaf(&self, leaf: &LeafNode) -> Result<()> {
+        for &ext_id in &self.non_default_exts {
+            if !leaf.capabilities.extensions.contains(&ext_id) {
                 return Err(Error::UnsupportedExtension(ext_id));
             }
         }
-        for &prop_id in &req.proposal_types {
-            if prop_id > 7 && !leaf.capabilities.proposals.contains(&prop_id) {
-                return Err(Error::UnsupportedProposalType(prop_id));
+        if let Some(ref req) = self.req_caps {
+            for &ext_id in &req.extension_types {
+                if ext_id > 5 && !leaf.capabilities.extensions.contains(&ext_id) {
+                    return Err(Error::UnsupportedExtension(ext_id));
+                }
+            }
+            for &prop_id in &req.proposal_types {
+                if prop_id > 7 && !leaf.capabilities.proposals.contains(&prop_id) {
+                    return Err(Error::UnsupportedProposalType(prop_id));
+                }
+            }
+            for &cred_id in &req.credential_types {
+                if !leaf.capabilities.credentials.contains(&cred_id) {
+                    return Err(Error::UnsupportedCredentialType(cred_id));
+                }
             }
         }
-        for &cred_id in &req.credential_types {
-            if !leaf.capabilities.credentials.contains(&cred_id) {
-                return Err(Error::UnsupportedCredentialType(cred_id));
+        if self.req_comps.is_empty() && self.req_safe_aad.is_empty() {
+            return Ok(());
+        }
+        // Draft-11 §5: an absent app_components or safe_aad component (or absent dictionary)
+        // in a LeafNode is equivalent to an empty list.
+        let (leaf_comps, leaf_safe_aad) = match find_extension(
+            &leaf.extensions,
+            Extension::APP_DATA_DICTIONARY,
+        ) {
+            Some(bytes) => {
+                let builtins = scan_dictionary_builtin_slices(bytes, ExtensionSite::LeafNode)?;
+                (
+                    builtins
+                        .app_components
+                        .map(|b| decode_component_list(b, true))
+                        .transpose()?
+                        .unwrap_or_default(),
+                    builtins
+                        .safe_aad
+                        .map(|b| decode_component_list(b, true))
+                        .transpose()?
+                        .unwrap_or_default(),
+                )
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        for &id in &self.req_comps {
+            if !leaf_comps.contains(&id) {
+                return Err(Error::MissingRequiredComponent(id));
             }
         }
-    }
-
-    // 2. Draft-11 §5 RequiredComponent check (app_components + safe_aad)
-    let Some(gc_dict_bytes) = find_extension(gc_exts, Extension::APP_DATA_DICTIONARY) else {
-        return Ok(());
-    };
-    let gc_dict = decode_dictionary(gc_dict_bytes, ExtensionSite::GroupContext)?;
-    let req_comps = gc_dict
-        .iter()
-        .find(|e| e.component_id == COMP_APP_COMPONENTS)
-        .map(|e| decode_component_list(&e.data, false))
-        .transpose()?
-        .unwrap_or_default();
-    let gc_safe_aad_entry = gc_dict.iter().find(|e| e.component_id == COMP_SAFE_AAD);
-    let gc_has_safe_aad = gc_safe_aad_entry.is_some();
-    let req_safe_aad = gc_safe_aad_entry
-        .map(|e| decode_component_list(&e.data, false))
-        .transpose()?
-        .unwrap_or_default();
-
-    let needs_any = gc_has_safe_aad
-        || req_comps.iter().any(|&id| id != COMP_APP_COMPONENTS)
-        || req_safe_aad
-            .iter()
-            .any(|&id| id != COMP_APP_COMPONENTS && id != COMP_SAFE_AAD);
-
-    if !needs_any {
-        return Ok(());
-    }
-
-    let leaf_dict_bytes = find_extension(&leaf.extensions, Extension::APP_DATA_DICTIONARY)
-        .ok_or(Error::MissingRequiredComponent(
-            if gc_has_safe_aad {
-                COMP_SAFE_AAD
-            } else {
-                req_comps
-                    .first()
-                    .copied()
-                    .or_else(|| req_safe_aad.first().copied())
-                    .unwrap_or(COMP_APP_COMPONENTS)
-            },
-        ))?;
-    let leaf_dict = decode_dictionary(leaf_dict_bytes, ExtensionSite::LeafNode)?;
-    let leaf_comps = leaf_dict
-        .iter()
-        .find(|e| e.component_id == COMP_APP_COMPONENTS)
-        .map(|e| decode_component_list(&e.data, true))
-        .transpose()?
-        .unwrap_or_default();
-    let leaf_safe_aad_entry = leaf_dict.iter().find(|e| e.component_id == COMP_SAFE_AAD);
-    if gc_has_safe_aad && leaf_safe_aad_entry.is_none() {
-        return Err(Error::MissingRequiredComponent(COMP_SAFE_AAD));
-    }
-    let leaf_safe_aad = leaf_safe_aad_entry
-        .map(|e| decode_component_list(&e.data, true))
-        .transpose()?
-        .unwrap_or_default();
-
-    for &id in &req_comps {
-        if id != COMP_APP_COMPONENTS && !leaf_comps.contains(&id) {
-            return Err(Error::MissingRequiredComponent(id));
+        for &id in &self.req_safe_aad {
+            if !leaf_safe_aad.contains(&id) {
+                return Err(Error::MissingRequiredComponent(id));
+            }
         }
+        Ok(())
     }
-    for &id in &req_safe_aad {
-        if !matches!(id, COMP_APP_COMPONENTS | COMP_SAFE_AAD) && !leaf_safe_aad.contains(&id) {
-            return Err(Error::MissingRequiredComponent(id));
-        }
-    }
-    Ok(())
+}
+
+/// Check that a `LeafNode` satisfies all `RequiredCapabilities` (RFC 9420 §11.1),
+/// non-default GroupContext extensions, and draft-11 §5 `RequiredComponent` requirements.
+pub fn check_leaf_supports_context(gc_exts: &[Extension], leaf: &LeafNode) -> Result<()> {
+    ContextRequirements::parse(gc_exts)?.check_leaf(leaf)
 }
 
 /// Draft-11 §5.3: `GroupContextExtensions` MUST preserve `AppDataDictionary` presence and exact bytes.
@@ -679,26 +820,23 @@ pub fn apply_app_data_updates_with_processor(
     if updates.is_empty() {
         return Ok(gc_exts.to_vec());
     }
-    let mut dict = match find_extension(gc_exts, Extension::APP_DATA_DICTIONARY) {
-        Some(bytes) => decode_dictionary(bytes, ExtensionSite::GroupContext)?,
-        None => Vec::new(),
-    };
+    let mut dict: BTreeMap<u16, Vec<u8>> =
+        match find_extension(gc_exts, Extension::APP_DATA_DICTIONARY) {
+            Some(bytes) => decode_dictionary(bytes, ExtensionSite::GroupContext)?
+                .into_iter()
+                .map(|c| (c.component_id, c.data))
+                .collect(),
+            None => BTreeMap::new(),
+        };
 
-    // Group updates by component_id while preserving order within each ID
-    let mut seen_ids: Vec<u16> = Vec::new();
-    for &(cid, _) in updates {
-        reject_zero_or_component_grease(cid)?;
-        if !seen_ids.contains(&cid) {
-            seen_ids.push(cid);
-        }
+    // Group updates by component_id in O(U log U) while preserving Commit order within each ID.
+    let mut grouped: BTreeMap<u16, Vec<&AppDataUpdateOp>> = BTreeMap::new();
+    for (cid, op) in updates {
+        reject_zero_or_component_grease(*cid)?;
+        grouped.entry(*cid).or_default().push(op);
     }
 
-    for cid in seen_ids {
-        let ops: Vec<&AppDataUpdateOp> = updates
-            .iter()
-            .filter(|(id, _)| *id == cid)
-            .map(|(_, op)| op)
-            .collect();
+    for (cid, ops) in grouped {
         // Draft-11 §4.7 mandatory conflict & presence rules apply unconditionally (even with a
         // custom `AppComponentProcessor`): Remove conflicts with any other op on the same
         // component_id, and removing an absent component is always rejected.
@@ -707,77 +845,56 @@ pub fn apply_app_data_updates_with_processor(
             if ops.len() != 1 {
                 return Err(Error::ConflictingProposals);
             }
-            if !dict.iter().any(|c| c.component_id == cid) {
+            if !dict.contains_key(&cid) {
                 return Err(Error::InvalidProposal);
             }
         }
 
         // Built-in components 1..=5 always use standard draft-11 semantics; application
         // components (> 5) may delegate to the caller's AppComponentProcessor if supplied.
-        if cid > COMP_APP_ACK
+        let next_val = if cid > COMP_APP_ACK
             && let Some(proc_fn) = processor
         {
-            let cur_val = dict
-                .iter()
-                .find(|c| c.component_id == cid)
-                .map(|c| c.data.as_slice());
-            match proc_fn(cid, cur_val, &ops)? {
-                Some(data) => {
-                    if has_remove {
-                        return Err(Error::InvalidProposal);
-                    }
-                    validate_component_payload(cid, &data, ExtensionSite::GroupContext)?;
-                    if let Some(entry) = dict.iter_mut().find(|c| c.component_id == cid) {
-                        entry.data = data;
-                    } else {
-                        dict.push(ComponentData {
-                            component_id: cid,
-                            data,
-                        });
-                        dict.sort_by_key(|c| c.component_id);
-                    }
-                }
-                None => {
-                    if !has_remove {
-                        return Err(Error::InvalidProposal);
-                    }
-                    if let Some(pos) = dict.iter().position(|c| c.component_id == cid) {
-                        dict.remove(pos);
-                    }
-                }
+            let cur_val = dict.get(&cid).map(Vec::as_slice);
+            let res = proc_fn(cid, cur_val, &ops)?;
+            if res.is_some() == has_remove {
+                return Err(Error::InvalidProposal);
             }
-            continue;
-        }
-
-        if has_remove {
-            let pos = dict
-                .iter()
-                .position(|c| c.component_id == cid)
-                .ok_or(Error::InvalidProposal)?;
-            dict.remove(pos);
+            if let Some(ref data) = res {
+                validate_component_payload(cid, data, ExtensionSite::GroupContext)?;
+            }
+            res
+        } else if has_remove {
+            None
         } else {
-            let mut final_data: Option<Vec<u8>> = None;
+            let mut final_data: Option<&Vec<u8>> = None;
             for op in ops {
                 if let AppDataUpdateOp::Update(data) = op {
                     validate_component_payload(cid, data, ExtensionSite::GroupContext)?;
-                    final_data = Some(data.clone());
+                    final_data = Some(data);
                 }
             }
-            if let Some(data) = final_data {
-                if let Some(entry) = dict.iter_mut().find(|c| c.component_id == cid) {
-                    entry.data = data;
-                } else {
-                    dict.push(ComponentData {
-                        component_id: cid,
-                        data,
-                    });
-                    dict.sort_by_key(|c| c.component_id);
+            final_data.cloned()
+        };
+
+        match next_val {
+            Some(data) => {
+                if !dict.contains_key(&cid) && dict.len() >= MAX_EXTENSIONS {
+                    return Err(Error::LimitExceeded);
                 }
+                dict.insert(cid, data);
+            }
+            None => {
+                dict.remove(&cid);
             }
         }
     }
 
-    let encoded_dict = encode_dictionary(&dict)?;
+    let entries: Vec<ComponentData> = dict
+        .into_iter()
+        .map(|(component_id, data)| ComponentData { component_id, data })
+        .collect();
+    let encoded_dict = encode_dictionary(&entries)?;
     // Re-validate final dictionary invariants (e.g., all non-1/2 entries declared in component 1)
     let _ = decode_dictionary(&encoded_dict, ExtensionSite::GroupContext)?;
 

@@ -319,10 +319,38 @@ impl RatchetTree {
         &mut self,
         suite: CipherSuite,
         sender_leaf: u32,
+        new_leaf: LeafNode,
+        leaf_secret: &[u8],
+        group_context_template: &GroupContext,
+        exclude_leaves: &[u32],
+        sig_seed: &[u8; 32],
+        rng: &mut impl CryptoRng,
+    ) -> Result<EncapPathResult> {
+        self.encap_path_cached::<P>(
+            suite,
+            sender_leaf,
+            new_leaf,
+            leaf_secret,
+            group_context_template,
+            exclude_leaves,
+            None,
+            sig_seed,
+            rng,
+        )
+    }
+
+    /// RFC 9420 §7.5 TreeKEM `Encap`, reusing a cached `ExpandedSigKey` to avoid ML-DSA-44
+    /// `from_seed` stack expansion on every Commit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encap_path_cached<P: CryptoProvider>(
+        &mut self,
+        suite: CipherSuite,
+        sender_leaf: u32,
         mut new_leaf: LeafNode,
         leaf_secret: &[u8],
         group_context_template: &GroupContext,
         exclude_leaves: &[u32],
+        expanded_sig: Option<&crate::crypto::ExpandedSigKey>,
         sig_seed: &[u8; 32],
         rng: &mut impl CryptoRng,
     ) -> Result<EncapPathResult> {
@@ -363,8 +391,14 @@ impl RatchetTree {
 
         new_leaf.leaf_node_source = LeafNodeSource::Commit(next_ph);
         let tbs = new_leaf.encode_tbs(Some(&group_context_template.group_id), Some(sender_leaf))?;
-        new_leaf.signature =
-            crate::crypto::sign_with_label::<P>(suite, sig_seed, b"LeafNodeTBS", &tbs, rng)?;
+        new_leaf.signature = crate::crypto::sign_with_label_cached::<P>(
+            suite,
+            expanded_sig,
+            sig_seed,
+            b"LeafNodeTBS",
+            &tbs,
+            rng,
+        )?;
         self.nodes[leaf_node_idx as usize] = Some(Arc::new(Node::Leaf(new_leaf.clone())));
         self.invalidate_path(leaf_node_idx);
 
