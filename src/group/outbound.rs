@@ -7,13 +7,13 @@ use rand_core::CryptoRng;
 
 use crate::codec::Encode;
 use crate::commit::{
-    finalize_epoch_transition, make_group_info, make_welcome,
-    validate_incoming_proposal, validate_tree_capabilities,
+    finalize_epoch_transition, make_group_info_cached, make_welcome, validate_incoming_proposal,
+    validate_tree_capabilities,
 };
 use crate::crypto::{CryptoProvider, ct_eq, sign_with_label_cached};
 use crate::extensions::{
     AppComponentProcessor, ExtensionSite, check_leaf_capabilities, check_leaf_supports_context,
-    validate_extensions, validate_message_aad,
+    validate_extensions, validate_message_aad_fast,
 };
 use crate::framing::{
     AuthenticatedContent, FramedContent, FramedContentBody, MlsMessage, MlsMessageBody,
@@ -68,7 +68,12 @@ impl<P: CryptoProvider> Group<P> {
         if !self.queue.is_empty() {
             return Err(Error::PendingProposalsBlockApplication);
         }
-        validate_message_aad(&self.group_context.extensions, &authenticated_data)?;
+        if plaintext.len() > crate::codec::DEFAULT_MAX_OPAQUE
+            || authenticated_data.len() > crate::codec::DEFAULT_MAX_OPAQUE
+        {
+            return Err(Error::LimitExceeded);
+        }
+        validate_message_aad_fast(&self.group_context.extensions, &authenticated_data)?;
         let next_rev = self.revision.checked_add(1).ok_or(Error::RevisionOverflow)?;
 
         let content = FramedContent {
@@ -103,11 +108,17 @@ impl<P: CryptoProvider> Group<P> {
             zeroize::Zeroize::zeroize(app);
         }
         let (priv_msg, send_plan) = protect_res?;
+        if priv_msg.ciphertext.len() > crate::codec::DEFAULT_MAX_OPAQUE {
+            return Err(Error::LimitExceeded);
+        }
         let wire = MlsMessage {
             version: ProtocolVersion::Mls10,
             body: MlsMessageBody::PrivateMessage(Box::new(priv_msg)),
         }
         .to_bytes()?;
+        if wire.len() > crate::codec::DEFAULT_MAX_OPAQUE {
+            return Err(Error::LimitExceeded);
+        }
 
         self.secret_tree.commit_send_key::<P>(send_plan)?;
         self.revision = next_rev;
@@ -124,7 +135,10 @@ impl<P: CryptoProvider> Group<P> {
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         self.check_active()?;
         proposal.validate_syntax()?;
-        validate_message_aad(&self.group_context.extensions, &authenticated_data)?;
+        if authenticated_data.len() > crate::codec::DEFAULT_MAX_OPAQUE {
+            return Err(Error::LimitExceeded);
+        }
+        validate_message_aad_fast(&self.group_context.extensions, &authenticated_data)?;
         let next_rev = self.revision.checked_add(1).ok_or(Error::RevisionOverflow)?;
 
         let is_self_remove = matches!(proposal, Proposal::SelfRemove);
@@ -206,7 +220,11 @@ impl<P: CryptoProvider> Group<P> {
             (w, None)
         };
 
-        // Validate queue & update-key capacity BEFORE committing send key (zero queue clone, #36).
+        // Reject oversized wire proposals upfront BEFORE queueing or committing a send key so
+        // peers and local snapshot restore can always decode the emitted proposal.
+        if wire.len() > crate::codec::DEFAULT_MAX_OPAQUE {
+            return Err(Error::LimitExceeded);
+        }
         let item = PendingProposal {
             reference: prop_ref.clone(),
             sender: Sender::Member(self.own_leaf),
@@ -408,7 +426,7 @@ impl<P: CryptoProvider> Group<P> {
     ) -> Result<StagedCommit<P>> {
         let processor = opts.app_processor;
         self.check_active()?;
-        validate_message_aad(&self.group_context.extensions, &authenticated_data)?;
+        validate_message_aad_fast(&self.group_context.extensions, &authenticated_data)?;
         let next_rev = self.revision.checked_add(1).ok_or(Error::RevisionOverflow)?;
         // Private commits bump revision on send AND again on merge; fail upfront if +2 overflows
         let merged_rev = if as_private {
@@ -452,13 +470,14 @@ impl<P: CryptoProvider> Group<P> {
 
             let mut leaf_secret = SecretBytes::zeroed(self.suite.hash_len());
             rng.fill_bytes(leaf_secret.as_mut_slice());
-            let encap = new_tree.encap_path::<P>(
+            let encap = new_tree.encap_path_cached::<P>(
                 self.suite,
                 self.own_leaf,
                 cur_leaf,
                 leaf_secret.as_slice(),
                 &next_gc_template,
                 &applied.added_leaf_indices,
+                self.expanded_sig_key(),
                 self.sig_seed.as_array(),
                 rng,
             )?;
@@ -526,7 +545,7 @@ impl<P: CryptoProvider> Group<P> {
         // Lazy GroupInfo: construct & sign GroupInfo ONLY when this Commit adds new members!
         // (Callers needing a signed GroupInfo without Adds can call `group.export_group_info`.)
         let (welcome_bytes, gi_bytes) = if !applied.added_members.is_empty() {
-            let gi = make_group_info::<P>(
+            let gi = make_group_info_cached::<P>(
                 self.suite,
                 &new_gc,
                 &new_tree,
@@ -535,6 +554,7 @@ impl<P: CryptoProvider> Group<P> {
                 self.own_leaf,
                 !opts.omit_welcome_ratchet_tree,
                 true,
+                self.expanded_sig_key(),
                 self.sig_seed.as_array(),
                 rng,
             )?;
@@ -681,7 +701,7 @@ impl<P: CryptoProvider> Group<P> {
             base_epoch: self.group_context.epoch,
             base_tree_hash: self.group_context.tree_hash.clone(),
             base_interim_transcript_hash: self.interim_transcript_hash.clone(),
-            next_group: Some(next_group),
+            next_group: Some(Box::new(next_group)),
         })
     }
 
@@ -778,7 +798,7 @@ impl<P: CryptoProvider> Group<P> {
         next.config = self.config;
         next.revision = next.revision.max(min_rev);
         next.past_epochs = self.build_next_past_epochs();
-        *self = next;
+        *self = *next;
         Ok(())
     }
 }

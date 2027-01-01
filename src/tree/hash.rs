@@ -121,6 +121,22 @@ impl RatchetTree {
         x: u32,
         excluded_leaves: &[u32],
     ) -> Result<Vec<u8>> {
+        if excluded_leaves.windows(2).all(|w| w[0] < w[1]) {
+            self.subtree_hash_sorted::<P>(suite, x, excluded_leaves)
+        } else {
+            let mut sorted = excluded_leaves.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            self.subtree_hash_sorted::<P>(suite, x, &sorted)
+        }
+    }
+
+    fn subtree_hash_sorted<P: CryptoProvider>(
+        &self,
+        suite: CipherSuite,
+        x: u32,
+        excluded_leaves: &[u32],
+    ) -> Result<Vec<u8>> {
         if x >= self.width() {
             return Err(Error::NodeOutOfBounds);
         }
@@ -129,10 +145,13 @@ impl RatchetTree {
             && hashes.len() == self.nodes.len()
             && let Some(Some(h)) = hashes.get(x as usize)
         {
-            let any_excluded_here = !excluded_leaves.is_empty()
-                && excluded_leaves
-                    .iter()
-                    .any(|&l| tree_math::leaf_in_subtree(l, x).unwrap_or(true));
+            let any_excluded_here = if excluded_leaves.is_empty() {
+                false
+            } else {
+                let (lo, hi) = tree_math::subtree_leaf_range(x, self.n_leaves())?;
+                let pos = excluded_leaves.partition_point(|&l| l < lo);
+                pos < excluded_leaves.len() && excluded_leaves[pos] <= hi
+            };
             if !any_excluded_here {
                 return Ok(h.as_slice().to_vec());
             }
@@ -142,7 +161,7 @@ impl RatchetTree {
             let mut w = Writer::new();
             w.write_u8(1);
             w.write_u32(leaf_idx);
-            let is_excluded = excluded_leaves.contains(&leaf_idx);
+            let is_excluded = excluded_leaves.binary_search(&leaf_idx).is_ok();
             match self.nodes[x as usize].as_deref() {
                 Some(Node::Leaf(l)) if !is_excluded => {
                     w.write_u8(1);
@@ -152,8 +171,9 @@ impl RatchetTree {
             }
             Ok(P::hash(suite, w.as_slice()))
         } else {
-            let left_hash = self.subtree_hash::<P>(suite, tree_math::left(x)?, excluded_leaves)?;
-            let right_hash = self.subtree_hash::<P>(
+            let left_hash =
+                self.subtree_hash_sorted::<P>(suite, tree_math::left(x)?, excluded_leaves)?;
+            let right_hash = self.subtree_hash_sorted::<P>(
                 suite,
                 tree_math::right(x, self.n_leaves())?,
                 excluded_leaves,
@@ -166,12 +186,18 @@ impl RatchetTree {
                     if excluded_leaves.is_empty() || p.unmerged_leaves.is_empty() {
                         p.encode(&mut w)?;
                     } else {
-                        let filtered: Vec<u32> = p
-                            .unmerged_leaves
-                            .iter()
-                            .copied()
-                            .filter(|u| !excluded_leaves.contains(u))
-                            .collect();
+                        // Both `p.unmerged_leaves` and `excluded_leaves` are strictly ascending:
+                        // linear O(|U| + |E|) two-pointer set difference.
+                        let mut filtered = Vec::with_capacity(p.unmerged_leaves.len());
+                        let mut ei = 0usize;
+                        for &u in &p.unmerged_leaves {
+                            while ei < excluded_leaves.len() && excluded_leaves[ei] < u {
+                                ei += 1;
+                            }
+                            if ei >= excluded_leaves.len() || excluded_leaves[ei] != u {
+                                filtered.push(u);
+                            }
+                        }
                         w.write_opaque(&p.encryption_key)?;
                         w.write_opaque(&p.parent_hash)?;
                         w.write_u32_vec(&filtered)?;
@@ -191,7 +217,7 @@ impl RatchetTree {
         parent: &ParentNode,
         sibling: u32,
     ) -> Result<Vec<u8>> {
-        let sibling_hash = self.subtree_hash::<P>(suite, sibling, &parent.unmerged_leaves)?;
+        let sibling_hash = self.subtree_hash_sorted::<P>(suite, sibling, &parent.unmerged_leaves)?;
         let mut w = Writer::new();
         w.write_opaque(&parent.encryption_key)?;
         w.write_opaque(&parent.parent_hash)?;

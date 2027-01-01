@@ -519,6 +519,26 @@ pub fn decode_snapshot<P: CryptoProvider>(
     decode_snapshot_with_aad::<P>(bytes, storage_mac_key, &[], expected_group_id, min_revision)
 }
 
+pub(crate) fn decode_snapshot_boxed_with_aad<P: CryptoProvider>(
+    bytes: &[u8],
+    storage_mac_key: &[u8; 32],
+    aad: &[u8],
+    expected_group_id: Option<&[u8]>,
+    min_revision: u64,
+) -> Result<Box<SnapshotData>> {
+    decode_snapshot_inner::<P, false>(bytes, storage_mac_key, aad, expected_group_id, min_revision)
+}
+
+pub(crate) fn decode_snapshot_boxed_verified_with_aad<P: CryptoProvider>(
+    bytes: &[u8],
+    storage_mac_key: &[u8; 32],
+    aad: &[u8],
+    expected_group_id: Option<&[u8]>,
+    min_revision: u64,
+) -> Result<Box<SnapshotData>> {
+    decode_snapshot_inner::<P, true>(bytes, storage_mac_key, aad, expected_group_id, min_revision)
+}
+
 /// Decode a trusted HMAC-authenticated Snapshot v2 bound to external `aad`.
 /// Skips `O(N)` peer leaf-signature verification and redundant PQ keygens (the HMAC key is
 /// the integrity trust boundary).
@@ -529,13 +549,8 @@ pub fn decode_snapshot_with_aad<P: CryptoProvider>(
     expected_group_id: Option<&[u8]>,
     min_revision: u64,
 ) -> Result<SnapshotData> {
-    decode_snapshot_inner::<P, false>(
-        bytes,
-        storage_mac_key,
-        aad,
-        expected_group_id,
-        min_revision,
-    )
+    decode_snapshot_inner::<P, false>(bytes, storage_mac_key, aad, expected_group_id, min_revision)
+        .map(|b| *b)
 }
 
 /// Decode and strictly re-verify a Snapshot v2 (empty external AAD).
@@ -564,11 +579,6 @@ pub fn decode_snapshot_verified_with_aad<P: CryptoProvider>(
     expected_group_id: Option<&[u8]>,
     min_revision: u64,
 ) -> Result<SnapshotData> {
-    decode_snapshot_inner::<P, true>(
-        bytes,
-        storage_mac_key,
-        aad,
-        expected_group_id,
-        min_revision,
-    )
+    decode_snapshot_inner::<P, true>(bytes, storage_mac_key, aad, expected_group_id, min_revision)
+        .map(|b| *b)
 }

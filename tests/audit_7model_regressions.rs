@@ -922,7 +922,16 @@ fn run_p1_regressions<P: CryptoProvider>() {
         );
     }
 
-    // F-18: SafeAAD group (even with empty COMP_SAFE_AAD list) MUST reject leaves lacking COMP_SAFE_AAD!
+    // F-18 (revised per draft-ietf-mls-extensions-11 §5):
+    // "A safe_aad or app_components component that is absent from a LeafNode is equivalent to one
+    // with an empty list. Support for the app_components and safe_aad components themselves is
+    // implied by support for the app_data_dictionary extension (see Section 4.6), so they are not
+    // listed, and an entry for either of them in a list is ignored."
+    // Therefore an empty `COMP_SAFE_AAD` list accepts leaves advertising `APP_DATA_DICTIONARY` in
+    // capabilities (while rejecting leaves without `APP_DATA_DICTIONARY` capability or missing
+    // non-empty required SafeAAD component IDs).
+    // Note: hosts running older `rmls` versions (prior to this fix) should upgrade all members
+    // before adding leaves that omit `COMP_SAFE_AAD` to an empty-SafeAAD group.
     {
         let safe_aad_gc = vec![Extension {
             extension_type: Extension::APP_DATA_DICTIONARY,
@@ -955,9 +964,9 @@ fn run_p1_regressions<P: CryptoProvider>() {
             &mut rng,
         )
         .unwrap();
-        let (no_safe_kp, _) = Group::<P>::create_key_package(
+        let (implied_safe_kp, _) = Group::<P>::create_key_package(
             suite,
-            Credential::Basic(b"bob-no-safeaad".to_vec()),
+            Credential::Basic(b"bob-implied-safeaad".to_vec()),
             &sb,
             full_caps(suite),
             default_lt(),
@@ -966,9 +975,32 @@ fn run_p1_regressions<P: CryptoProvider>() {
             &mut rng,
         )
         .unwrap();
+        a.create_commit(
+            vec![Proposal::Add(Box::new(implied_safe_kp))],
+            false,
+            vec![0x00],
+            false,
+            Some(2000),
+            &|_| None,
+            &mut rng,
+        )
+        .expect("draft-11 §5: leaf advertising APP_DATA_DICTIONARY satisfies empty COMP_SAFE_AAD");
+        let mut no_dict_caps = Capabilities::default_for_suite(suite);
+        no_dict_caps.extensions.clear();
+        let (no_dict_kp, _) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"bob-no-dict-cap".to_vec()),
+            &sb,
+            no_dict_caps,
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
         assert_eq!(
             a.create_commit(
-                vec![Proposal::Add(Box::new(no_safe_kp))],
+                vec![Proposal::Add(Box::new(no_dict_kp))],
                 false,
                 vec![0x00],
                 false,
@@ -977,8 +1009,8 @@ fn run_p1_regressions<P: CryptoProvider>() {
                 &mut rng,
             )
             .err(),
-            Some(Error::MissingRequiredComponent(COMP_SAFE_AAD)),
-            "F-18: leaf without COMP_SAFE_AAD must be rejected by SafeAAD group"
+            Some(Error::UnsupportedExtension(Extension::APP_DATA_DICTIONARY)),
+            "F-18: leaf without APP_DATA_DICTIONARY capability must be rejected by SafeAAD group"
         );
     }
 

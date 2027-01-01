@@ -11,7 +11,7 @@ use crate::commit::{
 use crate::crypto::{CryptoProvider, ct_eq};
 use crate::extensions::{
     AppComponentProcessor, ExtensionSite, check_leaf_capabilities, check_leaf_supports_context,
-    validate_extensions, validate_message_aad,
+    validate_extensions, validate_message_aad_fast,
 };
 use crate::framing::{
     AuthenticatedContent, FramedContentBody, MlsMessage, MlsMessageBody, PrivateMessage,
@@ -137,7 +137,7 @@ impl<P: CryptoProvider> Group<P> {
         if pm.content.epoch != self.group_context.epoch {
             return Err(Error::InvalidEpoch);
         }
-        validate_message_aad(
+        validate_message_aad_fast(
             &self.group_context.extensions,
             &pm.content.authenticated_data,
         )?;
@@ -220,7 +220,7 @@ impl<P: CryptoProvider> Group<P> {
                 .position(|pe| pe.epoch == pm.epoch)
                 .ok_or(Error::InvalidEpoch)?;
             let pe = &self.past_epochs[pe_idx];
-            validate_message_aad(&pe.group_context.extensions, &pm.authenticated_data)?;
+            validate_message_aad_fast(&pe.group_context.extensions, &pm.authenticated_data)?;
             let unprot = unprotect_private_message_peek_fast::<P>(
                 self.suite,
                 &pm,
@@ -267,7 +267,7 @@ impl<P: CryptoProvider> Group<P> {
             return Err(Error::InvalidEpoch);
         }
         // Validate negotiated SafeAAD BEFORE AEAD decryption (F-32).
-        validate_message_aad(&self.group_context.extensions, &pm.authenticated_data)?;
+        validate_message_aad_fast(&self.group_context.extensions, &pm.authenticated_data)?;
 
         // Validate-first: peek & decrypt & check NonzeroPadding & verify signature BEFORE ratchet commit!
         let unprot = unprotect_private_message_peek_fast::<P>(
@@ -668,7 +668,7 @@ impl<P: CryptoProvider> Group<P> {
             base_epoch: self.group_context.epoch,
             base_tree_hash: self.group_context.tree_hash.clone(),
             base_interim_transcript_hash: self.interim_transcript_hash.clone(),
-            next_group: Some(next_group),
+            next_group: Some(Box::new(next_group)),
         })
     }
 }

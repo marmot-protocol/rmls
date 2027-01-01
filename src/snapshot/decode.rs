@@ -37,7 +37,7 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
     aad: &[u8],
     expected_group_id: Option<&[u8]>,
     min_revision: u64,
-) -> Result<SnapshotData> {
+) -> Result<Box<SnapshotData>> {
     if bytes.len() < 32 + 4 + 2 + 2 || bytes.len() > MAX_SNAPSHOT_BYTES {
         return Err(Error::InvalidSnapshot);
     }
@@ -338,6 +338,7 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
     let mut psub = qr.read_sub_reader_bounded(MAX_SNAPSHOT_BYTES)?;
     let mut queue = ProposalQueue::new();
     queue.own_self_remove = own_self_remove;
+    let mut queue_bytes = 0usize;
     while !psub.is_empty() {
         let reference = psub.read_opaque()?;
         if reference.len() != suite.hash_len() {
@@ -360,11 +361,14 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
                 true,
             )?;
         }
-        queue.add(PendingProposal {
-            reference,
-            sender,
-            proposal,
-        })?;
+        queue.add_with_running_bytes(
+            &mut queue_bytes,
+            PendingProposal {
+                reference,
+                sender,
+                proposal,
+            },
+        )?;
     }
     qr.finish()?;
 
@@ -474,7 +478,7 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
         return Err(Error::InvalidSnapshot);
     }
 
-    Ok(SnapshotData {
+    Ok(Box::new(SnapshotData {
         suite,
         own_leaf,
         revision,
@@ -494,5 +498,5 @@ pub(crate) fn decode_snapshot_inner<P: CryptoProvider, const VERIFY_FULL: bool>(
         past_epochs,
         suspended_reinit,
         unknown_optional_tlvs,
-    })
+    }))
 }

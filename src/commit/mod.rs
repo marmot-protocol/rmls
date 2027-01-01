@@ -5,14 +5,17 @@ pub use welcome::{
     JoinedGroupState, KeyPackageSecrets, create_key_package, make_group_info, make_welcome,
     parse_external_senders, process_welcome, validate_key_package,
 };
+pub(crate) use welcome::{
+    make_group_info_cached, validate_key_package_inner, verify_key_package_crypto,
+};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::codec::Encode;
 use crate::crypto::{CryptoProvider, ct_eq, verify_with_label};
 use crate::extensions::{
-    AppComponentProcessor, AppDataUpdateOp, ExtensionSite, apply_app_data_updates_with_processor,
-    check_leaf_capabilities, check_leaf_supports_context, decode_dictionary, find_extension,
+    AppComponentProcessor, AppDataUpdateOp, ContextRequirements, ExtensionSite,
+    apply_app_data_updates_with_processor, check_leaf_capabilities, dictionary_contains_component,
     validate_extensions, validate_gce_preserves_dictionary,
 };
 use crate::hpke;
@@ -27,8 +30,8 @@ use crate::proposals::{
 use crate::tree::RatchetTree;
 use crate::types::{
     CipherSuite, ContentType, Error, Extension, GroupContext, KeyPackage, LeafNode, LeafNodeSource,
-    PreSharedKeyId, ProtocolVersion, Psk, ResumptionPskUsage, Result, SecretArray, Sender,
-    WireFormat,
+    MAX_PSKS, PreSharedKeyId, ProtocolVersion, Psk, ResumptionPskUsage, Result, SecretArray,
+    Sender, WireFormat,
 };
 
 /// Validate an incoming OR outbound standalone proposal & per-sender-type allow-list BEFORE queuing (RFC 9420 §12.1).
@@ -144,14 +147,10 @@ fn validate_app_data_update_intake(
     op: &AppDataUpdateOp,
 ) -> Result<()> {
     check_all_members_support_proposal(tree, None, PROP_APP_DATA_UPDATE)?;
-    if matches!(op, AppDataUpdateOp::Remove) {
-        let Some(bytes) = find_extension(&gc.extensions, Extension::APP_DATA_DICTIONARY) else {
-            return Err(Error::InvalidProposal);
-        };
-        let dict = decode_dictionary(bytes, ExtensionSite::GroupContext)?;
-        if !dict.iter().any(|c| c.component_id == component_id) {
-            return Err(Error::InvalidProposal);
-        }
+    if matches!(op, AppDataUpdateOp::Remove)
+        && !dictionary_contains_component(&gc.extensions, component_id)?
+    {
+        return Err(Error::InvalidProposal);
     }
     Ok(())
 }
@@ -188,6 +187,19 @@ fn validate_update_leaf_keys_against_tree(
     Ok(())
 }
 
+/// Verify only the cryptographic key validity and signature of an `Update` proposal's `LeafNode`.
+pub(crate) fn verify_update_leaf_crypto<P: CryptoProvider>(
+    suite: CipherSuite,
+    group_id: &[u8],
+    leaf_idx: u32,
+    leaf: &LeafNode,
+) -> Result<()> {
+    hpke::validate_public_key::<P>(suite, &leaf.encryption_key)?;
+    P::validate_sig_key(suite, &leaf.signature_key)?;
+    let tbs = leaf.encode_tbs(Some(group_id), Some(leaf_idx))?;
+    verify_with_label::<P>(suite, &leaf.signature_key, b"LeafNodeTBS", &tbs, &leaf.signature)
+}
+
 /// Validate an `Update` proposal's `LeafNode`.
 pub fn validate_update_leaf<P: CryptoProvider>(
     suite: CipherSuite,
@@ -195,16 +207,28 @@ pub fn validate_update_leaf<P: CryptoProvider>(
     leaf_idx: u32,
     leaf: &LeafNode,
 ) -> Result<()> {
+    let ctx_reqs = ContextRequirements::parse(&gc.extensions)?;
+    validate_update_leaf_inner::<P>(suite, &gc.group_id, &ctx_reqs, leaf_idx, leaf, false)
+}
+
+fn validate_update_leaf_inner<P: CryptoProvider>(
+    suite: CipherSuite,
+    group_id: &[u8],
+    ctx_reqs: &ContextRequirements,
+    leaf_idx: u32,
+    leaf: &LeafNode,
+    skip_sig: bool,
+) -> Result<()> {
     if !matches!(leaf.leaf_node_source, LeafNodeSource::Update) {
         return Err(Error::InvalidLeafNode);
     }
     validate_extensions(&leaf.extensions, ExtensionSite::LeafNode)?;
     check_leaf_capabilities(suite, leaf)?;
-    check_leaf_supports_context(&gc.extensions, leaf)?;
-    hpke::validate_public_key::<P>(suite, &leaf.encryption_key)?;
-    P::validate_sig_key(suite, &leaf.signature_key)?;
-    let tbs = leaf.encode_tbs(Some(&gc.group_id), Some(leaf_idx))?;
-    verify_with_label::<P>(suite, &leaf.signature_key, b"LeafNodeTBS", &tbs, &leaf.signature)
+    ctx_reqs.check_leaf(leaf)?;
+    if !skip_sig {
+        verify_update_leaf_crypto::<P>(suite, group_id, leaf_idx, leaf)?;
+    }
+    Ok(())
 }
 
 /// Validate PSK nonce length & resumption usage (RFC 9420 §8.4 / §11.2 / §11.3 / §12.1.4).
@@ -248,11 +272,12 @@ pub fn validate_tree_capabilities<P: CryptoProvider>(
     for ext_sender in parse_external_senders(gc_exts)? {
         P::validate_sig_key(suite, &ext_sender.signature_key)?;
     }
+    let ctx_reqs = ContextRequirements::parse(gc_exts)?;
     let mut cred_types: Vec<u16> = Vec::new();
     for l in 0..tree.n_leaves() {
         if let Some(leaf) = tree.leaf(l) {
             check_leaf_capabilities(suite, leaf)?;
-            check_leaf_supports_context(gc_exts, leaf)?;
+            ctx_reqs.check_leaf(leaf)?;
             let ct = leaf.credential.credential_type();
             if !cred_types.contains(&ct) {
                 cred_types.push(ct);
@@ -301,6 +326,35 @@ pub fn apply_commit_proposals<P: CryptoProvider>(
     now_secs: Option<u64>,
     processor: Option<&AppComponentProcessor<'_>>,
 ) -> Result<AppliedProposals> {
+    apply_commit_proposals_inner::<P>(
+        suite,
+        current_gc,
+        current_tree,
+        queue,
+        committer,
+        own_leaf,
+        proposals_or_refs,
+        now_secs,
+        processor,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_commit_proposals_inner<P: CryptoProvider>(
+    suite: CipherSuite,
+    current_gc: &GroupContext,
+    current_tree: &RatchetTree,
+    queue: &ProposalQueue,
+    committer: Sender,
+    own_leaf: Option<u32>,
+    proposals_or_refs: &[ProposalOrRef],
+    now_secs: Option<u64>,
+    processor: Option<&AppComponentProcessor<'_>>,
+    preverified_refs: Option<&HashSet<&[u8]>>,
+    preverified_inline_adds: bool,
+) -> Result<AppliedProposals> {
     let is_external_commit = matches!(committer, Sender::NewMemberCommit);
     let committer_leaf = match committer {
         Sender::Member(l) => Some(l),
@@ -308,16 +362,15 @@ pub fn apply_commit_proposals<P: CryptoProvider>(
         _ => return Err(Error::InvalidSender),
     };
 
-    let mut seen_refs: Vec<&[u8]> = Vec::new();
+    let mut seen_refs: HashSet<&[u8]> = HashSet::with_capacity(proposals_or_refs.len());
     let mut resolved: Vec<(Sender, Proposal, bool, Option<&[u8]>)> =
         Vec::with_capacity(proposals_or_refs.len());
     for item in proposals_or_refs {
         match item {
             ProposalOrRef::Reference(r) => {
-                if seen_refs.contains(&r.as_slice()) {
+                if !seen_refs.insert(r.as_slice()) {
                     return Err(Error::DuplicateProposal);
                 }
-                seen_refs.push(r.as_slice());
                 let (sender, prop) = queue.resolve(r).ok_or(Error::InvalidProposal)?;
                 prop.validate_syntax()?;
                 if is_external_commit && !matches!(prop, Proposal::SelfRemove) {
@@ -354,8 +407,9 @@ pub fn apply_commit_proposals<P: CryptoProvider>(
     let mut raw_updates: Vec<(u32, LeafNode, Option<Vec<u8>>)> = Vec::new();
     let mut self_removes: Vec<u32> = Vec::new();
     let mut removes: Vec<u32> = Vec::new();
-    let mut raw_adds: Vec<KeyPackage> = Vec::new();
+    let mut raw_adds: Vec<(KeyPackage, bool)> = Vec::new();
     let mut psks: Vec<PreSharedKeyId> = Vec::new();
+    let mut seen_psks: HashSet<PreSharedKeyId> = HashSet::new();
     let mut resumption_init_count: usize = 0;
     let mut non_default_prop_types: Vec<u16> = Vec::new();
     let mut reinit: Option<ReInitProposal> = None;
@@ -440,9 +494,17 @@ pub fn apply_commit_proposals<P: CryptoProvider>(
                 if is_external_commit {
                     return Err(Error::ExternalCommitError);
                 }
-                raw_adds.push(*kp);
+                let sig_verified = if is_inline {
+                    preverified_inline_adds
+                } else {
+                    pref.is_some_and(|r| preverified_refs.is_some_and(|s| s.contains(r)))
+                };
+                raw_adds.push((*kp, sig_verified));
             }
             Proposal::PreSharedKey(pid) => {
+                if psks.len() >= MAX_PSKS {
+                    return Err(Error::LimitExceeded);
+                }
                 validate_psk_id(
                     suite,
                     &current_gc.group_id,
@@ -450,7 +512,7 @@ pub fn apply_commit_proposals<P: CryptoProvider>(
                     is_external_commit,
                     &pid,
                 )?;
-                if psks.contains(&pid) {
+                if !seen_psks.insert(pid.clone()) {
                     return Err(Error::DuplicateProposal);
                 }
                 if let Psk::Resumption { usage, .. } = &pid.psk
@@ -488,18 +550,27 @@ pub fn apply_commit_proposals<P: CryptoProvider>(
     let after_gce = gce.unwrap_or_else(|| current_gc.extensions.clone());
     let new_extensions =
         apply_app_data_updates_with_processor(&after_gce, &app_updates, processor)?;
-    let mut next_gc_exts = current_gc.clone();
-    next_gc_exts.extensions = new_extensions.clone();
+    let ctx_reqs = ContextRequirements::parse(&new_extensions)?;
 
-    for (leaf_idx, leaf, _) in &raw_updates {
-        validate_update_leaf::<P>(suite, &next_gc_exts, *leaf_idx, leaf)?;
+    for (leaf_idx, leaf, pref) in &raw_updates {
+        let skip_sig = pref
+            .as_deref()
+            .is_some_and(|r| preverified_refs.is_some_and(|s| s.contains(r)));
+        validate_update_leaf_inner::<P>(
+            suite,
+            &current_gc.group_id,
+            &ctx_reqs,
+            *leaf_idx,
+            leaf,
+            skip_sig,
+        )?;
     }
     // RFC 9420 §10.1 / §12.2 (ValSem102): KeyPackage init_keys MUST be unique across all Adds
     // in a Commit and distinct from every added leaf's encryption_key.
     let mut add_init_keys: BTreeSet<&[u8]> = BTreeSet::new();
     let mut add_leaf_eks: BTreeSet<&[u8]> = BTreeSet::new();
-    for kp in &raw_adds {
-        validate_key_package::<P>(suite, kp, &new_extensions, now_secs)?;
+    for (kp, skip_sig) in &raw_adds {
+        validate_key_package_inner::<P>(suite, kp, &ctx_reqs, now_secs, *skip_sig)?;
         if !add_init_keys.insert(kp.init_key.as_slice()) {
             return Err(Error::DuplicateKeyInTree);
         }
@@ -551,7 +622,7 @@ pub fn apply_commit_proposals<P: CryptoProvider>(
     let mut added_members = Vec::with_capacity(raw_adds.len());
     let mut added_leaf_indices = Vec::with_capacity(raw_adds.len());
     let mut next_free_leaf = 0u32;
-    for kp in raw_adds {
+    for (kp, _) in raw_adds {
         let idx = new_tree.add_leaf_from(kp.leaf_node.clone(), &mut next_free_leaf)?;
         added_leaf_indices.push(idx);
         added_members.push((idx, kp));

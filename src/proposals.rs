@@ -410,7 +410,13 @@ impl ProposalQueue {
         self.pending.is_empty()
     }
 
-    pub fn check_can_add(&self, item: &PendingProposal) -> Result<()> {
+    fn item_encoded_bytes(item: &PendingProposal) -> Result<usize> {
+        Ok(Writer::encoded_len(&item.proposal)?
+            .saturating_add(item.reference.len())
+            .saturating_add(16))
+    }
+
+    fn check_counts(&self, item: &PendingProposal) -> Result<()> {
         if self.pending.iter().any(|p| p.reference == item.reference) {
             return Err(Error::DuplicateProposal);
         }
@@ -425,16 +431,15 @@ impl ProposalQueue {
         if sender_count >= MAX_PENDING_PER_SENDER {
             return Err(Error::LimitExceeded);
         }
-        let new_bytes = Writer::encoded_len(&item.proposal)?
-            .saturating_add(item.reference.len())
-            .saturating_add(16);
+        Ok(())
+    }
+
+    pub fn check_can_add(&self, item: &PendingProposal) -> Result<()> {
+        self.check_counts(item)?;
+        let new_bytes = Self::item_encoded_bytes(item)?;
         let mut cur_bytes = 0usize;
         for p in &self.pending {
-            let plen = Writer::encoded_len(&p.proposal)?;
-            cur_bytes = cur_bytes
-                .saturating_add(plen)
-                .saturating_add(p.reference.len())
-                .saturating_add(16);
+            cur_bytes = cur_bytes.saturating_add(Self::item_encoded_bytes(p)?);
         }
         if cur_bytes.saturating_add(new_bytes) > MAX_PENDING_BYTES {
             return Err(Error::LimitExceeded);
@@ -448,6 +453,24 @@ impl ProposalQueue {
 
     pub fn add(&mut self, item: PendingProposal) -> Result<()> {
         self.check_can_add(&item)?;
+        self.pending.push(item);
+        Ok(())
+    }
+
+    /// `O(1)` byte-accounting insertion for internal bulk reconstruction (e.g. `decode_snapshot_inner`)
+    /// where `running_bytes` tracks the exact encoded bytes of `self.pending`.
+    pub(crate) fn add_with_running_bytes(
+        &mut self,
+        running_bytes: &mut usize,
+        item: PendingProposal,
+    ) -> Result<()> {
+        self.check_counts(&item)?;
+        let new_bytes = Self::item_encoded_bytes(&item)?;
+        let next_total = running_bytes.saturating_add(new_bytes);
+        if next_total > MAX_PENDING_BYTES {
+            return Err(Error::LimitExceeded);
+        }
+        *running_bytes = next_total;
         self.pending.push(item);
         Ok(())
     }
