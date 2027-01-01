@@ -185,6 +185,7 @@ pub fn run_stateful_fuzz<P: CryptoProvider>(data: &[u8], limits: StatefulLimits)
                         CommitOptions {
                             app_processor: None,
                             omit_welcome_ratchet_tree: omit_tree,
+                            ..CommitOptions::default()
                         },
                         &psk_lookup,
                         &mut rng,

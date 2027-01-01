@@ -332,19 +332,19 @@ impl<P: CryptoProvider> ServiceInner<P> {
         Ok((kp, sec, sig_seed))
     }
 
-    fn ingest_proposals(
-        entry: &mut StateEntry<P>,
+    fn ingest_proposals_into(
+        group: &mut Group<P>,
+        external_psks: &HashMap<Vec<u8>, Vec<u8>>,
+        resumption_psks: &HashMap<(Vec<u8>, u64), SecretBytes>,
         raw_proposals: &[Vec<u8>],
     ) -> Result<(), Status> {
+        let lookup = |pid: &PreSharedKeyId| lookup_psk(external_psks, resumption_psks, pid);
         for raw in raw_proposals {
             if raw.is_empty() {
                 continue;
             }
             // If this proposal is already queued (e.g. we created it locally), skip duplicate.
-            let psk_ext = entry.external_psks.clone();
-            let psk_res = entry.resumption_psks.clone();
-            let lookup = |pid: &PreSharedKeyId| lookup_psk(&psk_ext, &psk_res, pid);
-            match entry.group.process_message(raw, None, &lookup) {
+            match group.process_message(raw, None, &lookup) {
                 Ok(ProcessedMessage::Proposal { .. }) => {}
                 Ok(_) => return Err(Status::invalid_argument("expected proposal message")),
                 Err(rmls::Error::OwnRatchetSkippedSlotForbidden)
@@ -360,6 +360,18 @@ impl<P: CryptoProvider> ServiceInner<P> {
         Ok(())
     }
 
+    fn ingest_proposals(
+        entry: &mut StateEntry<P>,
+        raw_proposals: &[Vec<u8>],
+    ) -> Result<(), Status> {
+        Self::ingest_proposals_into(
+            &mut entry.group,
+            &entry.external_psks,
+            &entry.resumption_psks,
+            raw_proposals,
+        )
+    }
+
     fn do_commit(&mut self, req: CommitRequest) -> Result<CommitResponse, Status> {
         let mut rng = OsXorShiftRng(self.rng.next_u64());
         let entry = self
@@ -367,32 +379,38 @@ impl<P: CryptoProvider> ServiceInner<P> {
             .get_mut(&req.state_id)
             .ok_or_else(|| Status::not_found("unknown state_id"))?;
 
-        Self::ingest_proposals(entry, &req.by_reference)?;
+        // Validate and stage on a cloned group so a failed Commit RPC never leaves
+        // by_reference proposals queued in live state.
+        let mut trial_group = entry.group.clone();
+        Self::ingest_proposals_into(
+            &mut trial_group,
+            &entry.external_psks,
+            &entry.resumption_psks,
+            &req.by_reference,
+        )?;
 
-        let suite = entry.group.suite();
-        let group_id = entry.group.group_id().to_vec();
+        let suite = trial_group.suite();
+        let group_id = trial_group.group_id().to_vec();
         let mut inline = Vec::with_capacity(req.by_value.len());
         for desc in &req.by_value {
             inline.push(proposal_from_description(
                 suite,
                 &group_id,
-                entry.group.tree(),
+                trial_group.tree(),
                 desc,
                 &mut rng,
             )?);
         }
 
-        let psk_ext = entry.external_psks.clone();
-        let psk_res = entry.resumption_psks.clone();
-        let lookup = |pid: &PreSharedKeyId| lookup_psk(&psk_ext, &psk_res, pid);
+        let lookup =
+            |pid: &PreSharedKeyId| lookup_psk(&entry.external_psks, &entry.resumption_psks, pid);
 
         let opts = CommitOptions {
             app_processor: None,
             omit_welcome_ratchet_tree: req.external_tree,
             force_path: req.force_path,
         };
-        let staged = entry
-            .group
+        let staged = trial_group
             .create_commit_with_options(
                 inline,
                 true,
@@ -409,6 +427,8 @@ impl<P: CryptoProvider> ServiceInner<P> {
             .commit_message
             .clone()
             .ok_or_else(|| Status::internal("missing commit_message"))?;
+        // For public commits, verify the serialized Commit actually carries an UpdatePath;
+        // private commits use the identical `include_path` decision in `rmls`.
         if req.force_path
             && staged.reinit.is_none()
             && let Ok(MlsMessage {
@@ -432,6 +452,7 @@ impl<P: CryptoProvider> ServiceInner<P> {
             Vec::new()
         };
 
+        entry.group = trial_group;
         entry.pending_commit = Some(staged);
         entry.pending_commit_wire = Some(commit_wire.clone());
 
@@ -1730,4 +1751,135 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_commit_does_not_leave_referenced_proposal_queued() {
+        let mut inner = ServiceInner::<RustCryptoProvider>::new();
+        let suite = CipherSuite::Mls128DhkemX25519Aes128GcmSha256Ed25519;
+
+        // Create Alice's group (1 member) and Bob's KeyPackage, then create a valid Add(Bob)
+        // proposal by Bob? No: Alice proposes Add(Bob) from a cloned group so Alice's live state
+        // does not already have the proposal queued, OR Alice creates a 2-member group with Bob
+        // and Bob proposes Add(Carol) so Alice receives Bob's proposal solely via `by_reference`.
+        let alice_seed = inner.new_sig_seed();
+        let mut rng = OsXorShiftRng(inner.rng.next_u64());
+        let mut alice = Group::<RustCryptoProvider>::create(
+            suite,
+            b"atomic-commit-gid".to_vec(),
+            Credential::Basic(b"alice".to_vec()),
+            &alice_seed,
+            default_caps(),
+            default_lifetime(),
+            vec![],
+            vec![],
+            default_config(),
+            &mut rng,
+        )
+        .expect("create alice");
+        let (bob_kp, bob_sec, _bob_seed) = inner
+            .create_kp(suite, b"bob".to_vec())
+            .expect("create bob kp");
+        let st_add_bob = alice
+            .create_commit(
+                vec![Proposal::Add(Box::new(bob_kp.clone()))],
+                false,
+                vec![],
+                false,
+                None,
+                &|_| None,
+                &mut rng,
+            )
+            .expect("add bob");
+        let wel = st_add_bob.welcome.clone().expect("welcome");
+        alice.merge_staged_commit(st_add_bob).expect("merge bob");
+        let mut bob = Group::<RustCryptoProvider>::join_from_welcome(
+            &wel,
+            &bob_kp,
+            &bob_sec,
+            None,
+            default_config(),
+            &|_| None,
+        )
+        .expect("bob join");
+
+        // Bob creates a valid Add(Carol) proposal wire message that Alice has NOT yet processed.
+        let (carol_kp, _carol_sec, _carol_seed) = inner
+            .create_kp(suite, b"carol".to_vec())
+            .expect("create carol kp");
+        let (add_carol_prop, _) = bob
+            .send_proposal(
+                Proposal::Add(Box::new(carol_kp)),
+                vec![],
+                false,
+                &mut rng,
+            )
+            .expect("bob propose add carol");
+
+        let state_id = inner.alloc_id();
+        let mut entry = StateEntry {
+            group: alice,
+            encrypt_handshake: false,
+            identity: b"alice".to_vec(),
+            sig_seed: alice_seed,
+            external_psks: HashMap::new(),
+            resumption_psks: HashMap::new(),
+            pending_commit: None,
+            pending_commit_wire: None,
+        };
+        entry.record_current_resumption_psk();
+        inner.states.insert(state_id, entry);
+
+        // First Commit RPC supplies the valid referenced Add(Carol) PLUS an invalid inline proposal.
+        let bad_req = CommitRequest {
+            state_id,
+            by_reference: vec![add_carol_prop],
+            by_value: vec![ProposalDescription {
+                proposal_type: b"add".to_vec(),
+                key_package: vec![0xDE, 0xAD, 0xBE, 0xEF], // invalid KeyPackage bytes
+                ..Default::default()
+            }],
+            force_path: false,
+            external_tree: false,
+        };
+        assert!(
+            inner.do_commit(bad_req).is_err(),
+            "Commit RPC with invalid inline proposal must fail"
+        );
+        assert!(
+            inner.states.get(&state_id).unwrap().pending_commit.is_none(),
+            "failed Commit RPC must not leave pending_commit set"
+        );
+
+        // Subsequent empty Commit RPC must NOT include Carol from the failed request!
+        let empty_req = CommitRequest {
+            state_id,
+            by_reference: vec![],
+            by_value: vec![],
+            force_path: false,
+            external_tree: false,
+        };
+        let resp = inner
+            .do_commit(empty_req)
+            .expect("empty Commit after failed Commit must succeed");
+        assert!(
+            resp.welcome.is_empty(),
+            "empty Commit must not emit a Welcome for Carol from the failed RPC"
+        );
+        let entry = inner.states.get_mut(&state_id).unwrap();
+        let staged = entry.pending_commit.take().expect("staged commit");
+        entry
+            .group
+            .merge_staged_commit(staged)
+            .expect("merge empty commit");
+        assert_eq!(
+            entry.group.member_count(),
+            2,
+            "member count must remain 2 (Alice + Bob); Carol must not have been added"
+        );
+    }
 }
