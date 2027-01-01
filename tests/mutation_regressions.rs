@@ -976,11 +976,17 @@ fn extensions_mutation_regressions() {
 
     // Custom processor MUST NOT be invoked for built-in component <= 5 (e.g., COMP_APP_ACK=5),
     // MUST be invoked for > 5 (e.g. 0x0040), and Remove must remove ONLY the target entry.
+    let custom_calls = std::cell::Cell::new(0usize);
     let proc_fn = |cid: u16, _cur: Option<&[u8]>, ops: &[&AppDataUpdateOp]| -> rmls::Result<Option<Vec<u8>>> {
         assert!(cid > COMP_APP_ACK, "processor must not be called for built-in <= 5");
+        custom_calls.set(custom_calls.get() + 1);
         match ops[0] {
             AppDataUpdateOp::Remove => Ok(None),
-            AppDataUpdateOp::Update(d) => Ok(Some(d.clone())),
+            AppDataUpdateOp::Update(d) => {
+                let mut out = b"custom:".to_vec();
+                out.extend_from_slice(d);
+                Ok(Some(out))
+            }
         }
     };
     // Built-in component 5 (COMP_APP_ACK) in GroupContext is rejected by standard validator, NOT passed to proc_fn
@@ -992,13 +998,28 @@ fn extensions_mutation_regressions() {
         ),
         Err(Error::InvalidExtension)
     );
+    assert_eq!(custom_calls.get(), 0);
+    // Custom processor transforming Update on 0x0040 proves processor output is actually applied
+    let after_custom_upd = apply_app_data_updates_with_processor(
+        &updated_exts,
+        &[(0x0040, AppDataUpdateOp::Update(b"v2".to_vec()))],
+        Some(&proc_fn),
+    )
+    .unwrap();
+    assert_eq!(custom_calls.get(), 1);
+    let d_upd = decode_dictionary(&after_custom_upd[0].extension_data, ExtensionSite::GroupContext).unwrap();
+    assert_eq!(
+        d_upd.iter().find(|c| c.component_id == 0x0040).map(|c| c.data.as_slice()),
+        Some(b"custom:v2".as_slice())
+    );
     // Custom processor removing 0x0040 leaves 0x0041 intact
     let after_custom_rm = apply_app_data_updates_with_processor(
-        &updated_exts,
+        &after_custom_upd,
         &[(0x0040, AppDataUpdateOp::Remove)],
         Some(&proc_fn),
     )
     .unwrap();
+    assert_eq!(custom_calls.get(), 2);
     let d_rm = decode_dictionary(&after_custom_rm[0].extension_data, ExtensionSite::GroupContext).unwrap();
     assert!(d_rm.iter().all(|c| c.component_id != 0x0040));
     assert!(d_rm.iter().any(|c| c.component_id == 0x0041));
@@ -1982,8 +2003,8 @@ fn tree_and_incoming_mutation_regressions() {
     assert!(alice.tree().validate::<RustCryptoProvider>(SUITE_25519, alice.group_id()).is_ok());
 
     // Now Alice removes Dave (leaf 3) & Carol adds Frank (slot 3, NO UpdatePath) -> leaf 3 (rnode=6)
-    // becomes an unmerged_leaf on root (node 3) & parent (node 5)! Exercises subtree_hash unmerged
-    // filtering (hash.rs:173) AND validate_parent_node unmerged_leaves (validate.rs:180, 203)!
+    // becomes an unmerged_leaf on root (node 3; node 5 is blank because leaf 3 was blank when Carol committed).
+    // Exercises subtree_hash unmerged filtering (hash.rs) AND validate_parent_node unmerged_leaves!
     let st_rm_d = alice
         .create_commit(vec![Proposal::Remove(3)], false, vec![], false, Some(500), &|_| None, &mut rng)
         .unwrap();
@@ -2041,12 +2062,45 @@ fn tree_and_incoming_mutation_regressions() {
     // Root node 3 now has unmerged_leaves == [3]: validate() MUST succeed (kills validate.rs:180, 203!)
     assert_eq!(alice.tree().parent_node(3).unwrap().unmerged_leaves, vec![3]);
     assert!(alice.tree().validate::<RustCryptoProvider>(SUITE_25519, alice.group_id()).is_ok());
-    // Uncached subtree_hash with excluded_leaves = &[3] MUST differ from &[0] on parent with unmerged_leaves = [3] (kills hash.rs:173!)
+    // Uncached & cached subtree_hash with excluded_leaves = &[3] MUST equal an independently
+    // constructed tree where leaf 3 is blank and removed from root.unmerged_leaves!
     let mut t_unm = alice.tree().clone();
     let _ = t_unm.compute_and_cache_tree_hash::<RustCryptoProvider>(SUITE_PQ).unwrap();
-    let h_ex3 = t_unm.subtree_hash::<RustCryptoProvider>(SUITE_25519, 3, &[3]).unwrap();
-    let h_ex0 = t_unm.subtree_hash::<RustCryptoProvider>(SUITE_25519, 3, &[0]).unwrap();
-    assert_ne!(h_ex3, h_ex0);
+    let h_ex3_uncached = t_unm.subtree_hash::<RustCryptoProvider>(SUITE_25519, 3, &[3]).unwrap();
+    let mut t_cached = alice.tree().clone();
+    let _ = t_cached.compute_and_cache_tree_hash::<RustCryptoProvider>(SUITE_25519).unwrap();
+    assert_eq!(
+        t_cached.subtree_hash::<RustCryptoProvider>(SUITE_25519, 3, &[3]).unwrap(),
+        h_ex3_uncached
+    );
+    assert_eq!(
+        t_cached.subtree_hash::<RustCryptoProvider>(SUITE_25519, 1, &[3]).unwrap(),
+        t_unm.subtree_hash::<RustCryptoProvider>(SUITE_25519, 1, &[3]).unwrap()
+    );
+    {
+        let mut p3_no_unm = alice.tree().parent_node(3).unwrap().clone();
+        p3_no_unm.unmerged_leaves.clear();
+        let mut w = Writer::new();
+        w.write_sub(|sub| {
+            // RFC 9420 §7.1 trims trailing blanks on wire: 5 nodes => 4-leaf tree with node 5 and leaf 3 blank.
+            let nodes: [Option<Node>; 5] = [
+                Some(Node::Leaf(alice.tree().leaf(0).unwrap().clone())),
+                Some(Node::Parent(alice.tree().parent_node(1).unwrap().clone())),
+                Some(Node::Leaf(alice.tree().leaf(1).unwrap().clone())),
+                Some(Node::Parent(p3_no_unm)),
+                Some(Node::Leaf(alice.tree().leaf(2).unwrap().clone())),
+            ];
+            for n in &nodes {
+                sub.write_option(n, |node, w2| node.encode(w2))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let t_clean = RatchetTree::decode_wire(w.as_slice()).unwrap();
+        assert_eq!(t_clean.n_leaves(), 4);
+        let h_clean = t_clean.subtree_hash::<RustCryptoProvider>(SUITE_25519, 3, &[]).unwrap();
+        assert_eq!(h_ex3_uncached, h_clean);
+    }
 
     // 1-member ExternalCommit self-resync on a 2-leaf tree where only leaf 1 is occupied
     // (leaf 0 is blank, leaf 1 self-removes via ExternalCommit) -> exercises truncate_to_empty_single!
@@ -2126,6 +2180,7 @@ fn tree_and_incoming_mutation_regressions() {
     assert_eq!(t_bad_sk.validate_structure_for_suite(SUITE_25519), Err(Error::InvalidKeyLength));
 
     let mut bad_p = parent3.clone();
+    bad_p.unmerged_leaves.clear();
     bad_p.encryption_key = vec![1; 16];
     let t_bad_pek = RatchetTree::decode_wire(&encode_raw_tree(&[
         Some(Node::Leaf(leaf0.clone())),
@@ -2157,6 +2212,7 @@ fn tree_and_incoming_mutation_regressions() {
     assert_eq!(t_dup_sk.check_unique_keys(), Err(Error::DuplicateKeyInTree));
 
     let mut dup_p = parent3.clone();
+    dup_p.unmerged_leaves.clear();
     dup_p.encryption_key = leaf0.encryption_key.clone();
     let t_dup_p = RatchetTree::decode_wire(&encode_raw_tree(&[
         Some(Node::Leaf(leaf0.clone())),
@@ -2198,58 +2254,51 @@ fn tree_and_incoming_mutation_regressions() {
         Err(Error::InvalidUnmergedLeaves)
     );
 
-    // 6b. Out-of-bounds unmerged leaf (>= n_leaves) -> resolve_rec AND validate return InvalidUnmergedLeaves
+    // 6b. Out-of-bounds unmerged leaf (>= n_leaves) -> rejected directly at wire decode
     let mut p_oob_u = parent3.clone();
     p_oob_u.unmerged_leaves = vec![4];
-    let t_oob_u = RatchetTree::decode_wire(&encode_raw_tree(&[
-        Some(Node::Leaf(leaf0.clone())),
-        Some(Node::Parent(parent1.clone())),
-        Some(Node::Leaf(leaf1.clone())),
-        Some(Node::Parent(p_oob_u)),
-        Some(Node::Leaf(leaf2.clone())),
-        None,
-        Some(Node::Leaf(leaf3.clone())),
-    ]))
-    .unwrap();
-    assert_eq!(t_oob_u.resolution(3), Err(Error::InvalidUnmergedLeaves));
     assert_eq!(
-        t_oob_u.validate::<RustCryptoProvider>(SUITE_25519, alice.group_id()),
+        RatchetTree::decode_wire(&encode_raw_tree(&[
+            Some(Node::Leaf(leaf0.clone())),
+            Some(Node::Parent(parent1.clone())),
+            Some(Node::Leaf(leaf1.clone())),
+            Some(Node::Parent(p_oob_u)),
+            Some(Node::Leaf(leaf2.clone())),
+            None,
+            Some(Node::Leaf(leaf3.clone())),
+        ])),
         Err(Error::InvalidUnmergedLeaves)
     );
 
-    // 6c. Unmerged leaf pointing to a blank leaf -> InvalidUnmergedLeaves
+    // 6c. Unmerged leaf pointing to a blank leaf -> rejected directly at wire decode
     let mut p_blank_u = parent3.clone();
     p_blank_u.unmerged_leaves = vec![2];
-    let t_blank_u = RatchetTree::decode_wire(&encode_raw_tree(&[
-        Some(Node::Leaf(leaf0.clone())),
-        Some(Node::Parent(parent1.clone())),
-        Some(Node::Leaf(leaf1.clone())),
-        Some(Node::Parent(p_blank_u)),
-        None,
-        None,
-        Some(Node::Leaf(leaf3.clone())),
-    ]))
-    .unwrap();
     assert_eq!(
-        t_blank_u.validate::<RustCryptoProvider>(SUITE_25519, alice.group_id()),
+        RatchetTree::decode_wire(&encode_raw_tree(&[
+            Some(Node::Leaf(leaf0.clone())),
+            Some(Node::Parent(parent1.clone())),
+            Some(Node::Leaf(leaf1.clone())),
+            Some(Node::Parent(p_blank_u)),
+            None,
+            None,
+            Some(Node::Leaf(leaf3.clone())),
+        ])),
         Err(Error::InvalidUnmergedLeaves)
     );
 
-    // 6d. Unmerged leaf outside parent1's subtree (leaf 2 is in right half, not under node 1) -> InvalidUnmergedLeaves
+    // 6d. Unmerged leaf outside parent1's subtree (leaf 2 is in right half, not under node 1) -> rejected at wire decode
     let mut p1_wrong_sub = parent1.clone();
     p1_wrong_sub.unmerged_leaves = vec![2];
-    let t_wrong_sub = RatchetTree::decode_wire(&encode_raw_tree(&[
-        Some(Node::Leaf(leaf0.clone())),
-        Some(Node::Parent(p1_wrong_sub)),
-        Some(Node::Leaf(leaf1.clone())),
-        Some(Node::Parent(parent3.clone())),
-        Some(Node::Leaf(leaf2.clone())),
-        None,
-        Some(Node::Leaf(leaf3.clone())),
-    ]))
-    .unwrap();
     assert_eq!(
-        t_wrong_sub.validate::<RustCryptoProvider>(SUITE_25519, alice.group_id()),
+        RatchetTree::decode_wire(&encode_raw_tree(&[
+            Some(Node::Leaf(leaf0.clone())),
+            Some(Node::Parent(p1_wrong_sub)),
+            Some(Node::Leaf(leaf1.clone())),
+            Some(Node::Parent(parent3.clone())),
+            Some(Node::Leaf(leaf2.clone())),
+            None,
+            Some(Node::Leaf(leaf3.clone())),
+        ])),
         Err(Error::InvalidUnmergedLeaves)
     );
 
@@ -2354,18 +2403,45 @@ fn tree_and_incoming_mutation_regressions() {
     assert!(alice.tree().validate::<RustCryptoProvider>(SUITE_25519, alice.group_id()).is_ok());
 
     // 7. merge_update_path: duplicate encryption key matching pre-merge overwritten parent key -> DuplicateKeyInTree
-    // (kills tree/mod.rs:463 || -> && because parent1 is about to be overwritten!)
+    // Test both path-node position and leaf_node position reusing pre-merge parent1's key.
     let mut t_merge = t1.clone();
     let t1_parent1_ek = t1.parent_node(1).unwrap().encryption_key.clone();
     let mut dup_up_leaf = leaf0.clone();
     let (_, fresh1) = hpke::derive_key_pair::<RustCryptoProvider>(SUITE_25519, &[0x91; 32]).unwrap();
     let (_, fresh2) = hpke::derive_key_pair::<RustCryptoProvider>(SUITE_25519, &[0x92; 32]).unwrap();
+    let (_, fresh3) = hpke::derive_key_pair::<RustCryptoProvider>(SUITE_25519, &[0x93; 32]).unwrap();
     dup_up_leaf.encryption_key = fresh1;
-    let bad_up = UpdatePath {
-        leaf_node: dup_up_leaf,
+    let bad_up_node = UpdatePath {
+        leaf_node: dup_up_leaf.clone(),
         nodes: vec![
             UpdatePathNode {
-                encryption_key: t1_parent1_ek, // matches pre-merge parent1 in t1!
+                encryption_key: t1_parent1_ek.clone(), // matches pre-merge parent1 in t1!
+                encrypted_path_secret: vec![],
+            },
+            UpdatePathNode {
+                encryption_key: fresh2.clone(),
+                encrypted_path_secret: vec![],
+            },
+        ],
+    };
+    assert_eq!(
+        t_merge.merge_update_path::<RustCryptoProvider>(
+            SUITE_25519,
+            alice.group_id(),
+            0,
+            &bad_up_node,
+            &[],
+            false,
+        ),
+        Err(Error::DuplicateKeyInTree)
+    );
+    let mut dup_up_leaf_ek = leaf0.clone();
+    dup_up_leaf_ek.encryption_key = t1_parent1_ek;
+    let bad_up_leaf = UpdatePath {
+        leaf_node: dup_up_leaf_ek,
+        nodes: vec![
+            UpdatePathNode {
+                encryption_key: fresh3,
                 encrypted_path_secret: vec![],
             },
             UpdatePathNode {
@@ -2379,7 +2455,7 @@ fn tree_and_incoming_mutation_regressions() {
             SUITE_25519,
             alice.group_id(),
             0,
-            &bad_up,
+            &bad_up_leaf,
             &[],
             false,
         ),
