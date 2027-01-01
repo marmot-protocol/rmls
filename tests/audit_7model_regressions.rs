@@ -2720,6 +2720,7 @@ fn run_mdk2_apis_and_triage_regressions<P: CryptoProvider>() {
                 rmls::group::CommitOptions {
                     app_processor: None,
                     omit_welcome_ratchet_tree: true,
+                    force_path: false,
                 },
                 &no_psks,
                 &mut rng,
@@ -2779,6 +2780,97 @@ fn run_mdk2_apis_and_triage_regressions<P: CryptoProvider>() {
         assert_eq!(
             joiner.epoch_authenticator().unwrap(),
             alice.epoch_authenticator().unwrap()
+        );
+
+        // 2b. CommitOptions::force_path forces an UpdatePath on Add-only commits (RFC 9420 §12.4.1)
+        // and still omits UpdatePath on ReInit commits (RFC 9420 §12.1.5).
+        let mut alice_fp = alice.clone();
+        let (fp_kp, fp_sec) = Group::<P>::create_key_package(
+            suite,
+            Credential::Basic(b"force-path-joiner".to_vec()),
+            &[0x67; 32],
+            full_caps(suite),
+            default_lt(),
+            vec![],
+            vec![],
+            &mut rng,
+        )
+        .unwrap();
+        let st_fp = alice_fp
+            .create_commit_with_options(
+                vec![Proposal::Add(Box::new(fp_kp.clone()))],
+                false,
+                vec![],
+                false,
+                Some(2000),
+                rmls::group::CommitOptions {
+                    force_path: true,
+                    ..rmls::group::CommitOptions::default()
+                },
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        let fp_commit_msg =
+            rmls::framing::MlsMessage::from_bytes(st_fp.commit_message.as_ref().unwrap()).unwrap();
+        let rmls::framing::MlsMessageBody::PublicMessage(fp_pm) = fp_commit_msg.body else {
+            panic!("expected PublicMessage");
+        };
+        let rmls::framing::FramedContentBody::Commit(fp_c) = fp_pm.content.body else {
+            panic!("expected Commit");
+        };
+        assert!(
+            fp_c.path.is_some(),
+            "CommitOptions::force_path must emit an UpdatePath on Add-only commits"
+        );
+        let fp_welcome = st_fp.welcome.clone().unwrap();
+        alice_fp.merge_staged_commit(st_fp).unwrap();
+        let fp_joined = Group::<P>::join_from_welcome_at(
+            &fp_welcome,
+            &fp_kp,
+            &fp_sec,
+            None,
+            Some(2000),
+            GroupConfig::default(),
+            &no_psks,
+        )
+        .expect("join from force_path Welcome with path_secret");
+        assert_eq!(
+            alice_fp.epoch_authenticator().unwrap(),
+            fp_joined.epoch_authenticator().unwrap()
+        );
+        let st_reinit_fp = alice_fp
+            .create_commit_with_options(
+                vec![Proposal::ReInit(ReInitProposal {
+                    group_id: b"reinit-force-path-gid".to_vec(),
+                    version: ProtocolVersion::Mls10,
+                    cipher_suite: suite,
+                    extensions: vec![],
+                })],
+                false,
+                vec![],
+                false,
+                Some(2000),
+                rmls::group::CommitOptions {
+                    force_path: true,
+                    ..rmls::group::CommitOptions::default()
+                },
+                &no_psks,
+                &mut rng,
+            )
+            .unwrap();
+        let re_msg =
+            rmls::framing::MlsMessage::from_bytes(st_reinit_fp.commit_message.as_ref().unwrap())
+                .unwrap();
+        let rmls::framing::MlsMessageBody::PublicMessage(re_pm) = re_msg.body else {
+            panic!("expected PublicMessage");
+        };
+        let rmls::framing::FramedContentBody::Commit(re_c) = re_pm.content.body else {
+            panic!("expected Commit");
+        };
+        assert!(
+            re_c.path.is_none(),
+            "ReInit commit must omit UpdatePath even when force_path=true"
         );
         let msg = alice
             .create_application_message(b"welcome-oob-works", vec![], &mut rng)

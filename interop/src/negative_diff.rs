@@ -2,18 +2,23 @@
 //! `OpenMLS`, and `mls-rs` (on classical suites `0x0001`, `0x0003`; 3-way on PQ suites
 //! `0x0010`, `0x0020`).
 //!
-//! Generates live MLS wire artifacts from real active groups, applies targeted RFC 9420
-//! wire-level and cryptographically-authentic semantic mutations (valid signatures, valid
-//! membership MACs, valid AEAD encryption), feeds each mutated artifact to fresh/isolated
-//! instances of every implementation, and asserts accept/reject parity.
+//! Generates live MLS wire artifacts from real active groups, verifies positive controls
+//! for both normal API outputs and every hand-built artifact builder (no-op mutations),
+//! then applies 63 targeted RFC 9420 wire-level and cryptographically-authentic semantic
+//! mutations and asserts:
+//! - 100% identical error variant between `rmls-rc` and `rmls-libcrux`;
+//! - Exact expected `rmls::Error` variant (proving the named RFC check triggered, not a
+//!   fallback path or confirmation-tag mismatch);
+//! - Strict accept/reject parity against `OpenMLS` and `mls-rs`.
 
 use rand_core::{Rng, TryCryptoRng, TryRng};
 use rmls::codec::{Decode, Encode, Writer};
 use rmls::commit::make_welcome;
 use rmls::crypto::{CryptoProvider, LibcruxPqProvider, RustCryptoProvider, sign_with_label};
 use rmls::framing::{
-    FramedContent, FramedContentBody, MlsMessage, MlsMessageBody, PrivateMessage, PublicMessage,
-    SenderData, protect_public_message, sign_framed_content,
+    AuthenticatedContent, FramedContent, FramedContentBody, MlsMessage, MlsMessageBody,
+    PrivateMessage, PublicMessage, SenderData, protect_public_message, sign_framed_content,
+    unprotect_private_message_peek_fast,
 };
 use rmls::hpke;
 use rmls::key_schedule::{EpochSecrets, compute_membership_tag};
@@ -22,8 +27,8 @@ use rmls::secret_tree::apply_reuse_guard;
 use rmls::snapshot::{SnapshotData, decode_snapshot};
 use rmls::tree::RatchetTree;
 use rmls::types::{
-    Capabilities, CipherSuite, ContentType, Credential, Extension, GroupContext, GroupInfo,
-    KeyPackage, LeafNode, LeafNodeSource, Lifetime, Node, ProtocolVersion, Sender, WireFormat,
+    Capabilities, CipherSuite, Credential, Extension, GroupContext, GroupInfo, KeyPackage,
+    LeafNode, LeafNodeSource, Lifetime, Node, ProtocolVersion, Sender, UpdatePath, WireFormat,
 };
 
 use crate::mlsrs_peer;
@@ -65,10 +70,11 @@ enum TargetOp {
 enum ParityPolicy {
     /// Every implementation MUST reject.
     AllReject,
-    /// `rmls` MUST reject; another reference stack is known to accept (documented with reason).
+    /// `rmls` MUST reject; exact accept/reject behavior of reference stacks is pinned so
+    /// exemptions cannot silently go stale if a peer tightens validation.
     RmlsStricter {
-        openmls_may_accept: bool,
-        mlsrs_may_accept: bool,
+        openmls_accepts: bool,
+        mlsrs_accepts: bool,
         reason: &'static str,
     },
 }
@@ -119,6 +125,7 @@ struct LiveFixture {
     targets: Vec<Box<dyn InteropPeer>>,
     stale_commit_wire: Vec<u8>,
     valid_commit_wire: Vec<u8>,
+    valid_priv_commit_wire: Vec<u8>,
     valid_app_wire: Vec<u8>,
     valid_group_info_wire: Vec<u8>,
     valid_kp_wire: Vec<u8>,
@@ -126,9 +133,6 @@ struct LiveFixture {
 }
 
 impl LiveFixture {
-    /// Build a deterministic live group where `committer` (leaf 0) has added all target peers
-    /// and performed one Update commit so the tree has populated non-blank parent nodes with valid
-    /// parent hashes, AND another member has been added after an update so `unmerged_leaves` exist.
     fn build(suite: u16, seed_salt: u64) -> Self {
         let cs = CipherSuite::from_u16(suite).expect("suite");
         let kinds = target_kinds(suite);
@@ -158,8 +162,8 @@ impl LiveFixture {
             peer.join_welcome(cb.welcome_wire.as_ref().expect("welcome"));
             targets.push(peer);
 
-            // After adding peer 1, have committer do an Update so parent node 1 has a valid
-            // non-empty parent_hash; subsequent adds create unmerged_leaves in parent nodes!
+            // After adding peer 1, committer performs an Update so parent node 1 has a valid
+            // non-empty parent_hash; subsequent adds create unmerged_leaves in parent nodes.
             if i == 1 {
                 let upd = committer.commit_update(false);
                 stale_commit_wire = upd.commit_wire.clone();
@@ -169,7 +173,6 @@ impl LiveFixture {
             }
         }
 
-        // Export GroupInfo & SnapshotData BEFORE generating post-snapshot test messages
         let valid_group_info_wire = committer.export_group_info();
         let mac_key = [0x42u8; 32];
         let snap_bytes = committer
@@ -178,26 +181,29 @@ impl LiveFixture {
             .unwrap()
             .snapshot(&mac_key)
             .expect("snapshot");
-        let snap = decode_snapshot::<RustCryptoProvider>(
-            snap_bytes.as_slice(),
-            &mac_key,
-            None,
-            0,
-        )
-        .expect("decode snapshot");
+        let snap =
+            decode_snapshot::<RustCryptoProvider>(snap_bytes.as_slice(), &mac_key, None, 0)
+                .expect("decode snapshot");
 
-        // Prepare valid baseline messages without mutating committer's epoch (use cloned Group!)
-        let mut cloned_group = committer.group.as_ref().unwrap().clone();
-        let mut rng = NegRng(0xCAFE ^ seed_salt);
-        let st_commit = cloned_group
-            .create_commit(vec![], false, vec![], false, None, &|_| None, &mut rng)
-            .expect("baseline commit");
+        // Build baseline valid PublicMessage Commit, PrivateMessage Commit, and PrivateMessage App
+        // from isolated clones so committer's epoch/ratchets remain untouched.
+        let mut pub_clone = committer.group.as_ref().unwrap().clone();
+        let mut rng_pub = NegRng(0xCAFE ^ seed_salt);
+        let st_commit = pub_clone
+            .create_commit(vec![], false, vec![], false, None, &|_| None, &mut rng_pub)
+            .expect("baseline public commit");
         let valid_commit_wire = st_commit.commit_message.expect("commit wire");
-        let valid_app_wire = cloned_group
-            .create_application_message(b"baseline-app-payload", vec![], &mut rng)
+        let valid_app_wire = pub_clone
+            .create_application_message(b"baseline-app-payload", vec![], &mut rng_pub)
             .expect("baseline app");
 
-        // Valid baseline KeyPackage from a fresh outsider
+        let mut priv_clone = committer.group.as_ref().unwrap().clone();
+        let mut rng_priv = NegRng(0xBEEF ^ seed_salt);
+        let st_priv_commit = priv_clone
+            .create_commit(vec![], false, vec![], true, None, &|_| None, &mut rng_priv)
+            .expect("baseline private commit");
+        let valid_priv_commit_wire = st_priv_commit.commit_message.expect("priv commit wire");
+
         let mut outsider = RmlsPeer::<RustCryptoProvider>::new(
             ImplKind::RmlsRustCrypto,
             suite,
@@ -213,11 +219,26 @@ impl LiveFixture {
             targets,
             stale_commit_wire,
             valid_commit_wire,
+            valid_priv_commit_wire,
             valid_app_wire,
             valid_group_info_wire,
             valid_kp_wire,
             snap,
         }
+    }
+
+    fn baseline_update_path(&self) -> UpdatePath {
+        let MlsMessage {
+            body: MlsMessageBody::PublicMessage(pm),
+            ..
+        } = MlsMessage::from_bytes(&self.valid_commit_wire).unwrap()
+        else {
+            panic!("baseline commit not PublicMessage");
+        };
+        let FramedContentBody::Commit(c) = pm.content.body else {
+            panic!("baseline body not Commit");
+        };
+        c.path.expect("baseline commit must carry UpdatePath")
     }
 
     fn sign_and_mac_public_msg(
@@ -251,8 +272,7 @@ impl LiveFixture {
         .expect("encode msg")
     }
 
-    /// Sign and compute a valid membership_tag even for `ContentType::Application`
-    /// (bypassing `protect_public_message`'s own guard so we test receiver rejection!).
+    /// Sign and compute a valid membership_tag even for `ContentType::Application`.
     fn sign_and_mac_public_raw(
         &self,
         content: FramedContent,
@@ -315,18 +335,10 @@ impl LiveFixture {
         );
     }
 
-    fn eval_on_targets(
-        mut self,
-        name: &'static str,
-        op: TargetOp,
-        wire: &[u8],
-    ) -> NegOutcome {
+    fn eval_on_targets(mut self, name: &'static str, op: TargetOp, wire: &[u8]) -> NegOutcome {
         let mut results = Vec::with_capacity(self.targets.len());
         match op {
             TargetOp::ExternalJoin => {
-                // ExternalJoin MUST run on fresh outsider peers whose signature keys are NOT
-                // already present in the group's RatchetTree (otherwise RFC 9420 §7.3 key
-                // uniqueness rejects even a valid GroupInfo!).
                 for (i, &k) in target_kinds(self.suite).iter().enumerate() {
                     let mut outsider = spawn_peer(
                         k,
@@ -356,35 +368,44 @@ impl LiveFixture {
     }
 }
 
-fn verify_outcome(outcome: &NegOutcome, policy: ParityPolicy) {
-    let mut rmls_rc_ok = None;
-    let mut rmls_lc_ok = None;
-    let mut openmls_ok = None;
-    let mut mlsrs_ok = None;
+fn verify_outcome(outcome: &NegOutcome, expected_rmls_errs: &[&str], policy: ParityPolicy) {
+    let mut rmls_rc: Option<&Result<(), String>> = None;
+    let mut rmls_lc: Option<&Result<(), String>> = None;
+    let mut openmls_ok: Option<bool> = None;
+    let mut mlsrs_ok: Option<bool> = None;
 
     for (kind, res) in &outcome.results {
         match kind {
-            ImplKind::RmlsRustCrypto => rmls_rc_ok = Some(res.is_ok()),
-            ImplKind::RmlsLibcruxPq => rmls_lc_ok = Some(res.is_ok()),
+            ImplKind::RmlsRustCrypto => rmls_rc = Some(res),
+            ImplKind::RmlsLibcruxPq => rmls_lc = Some(res),
             ImplKind::OpenMls => openmls_ok = Some(res.is_ok()),
             ImplKind::MlsRs => mlsrs_ok = Some(res.is_ok()),
             ImplKind::Zmls => {}
         }
     }
 
-    // Invariant 1: rmls-rc and rmls-libcrux MUST have 100% identical accept/reject behavior!
+    let rc = rmls_rc.expect("rmls-rc present");
+    let lc = rmls_lc.expect("rmls-libcrux present");
+
+    // Invariant 1: rmls-rc and rmls-libcrux MUST return the exact same error variant!
     assert_eq!(
-        rmls_rc_ok, rmls_lc_ok,
-        "BACKEND PARITY FAILURE in {} (suite {:#06x}): rmls-rc={:?}, rmls-libcrux={:?}",
-        outcome.name, outcome.suite, outcome.results[0], outcome.results[1]
+        rc, lc,
+        "BACKEND PARITY FAILURE in '{}' (suite {:#06x}): rmls-rc={rc:?}, rmls-libcrux={lc:?}",
+        outcome.name, outcome.suite
     );
 
-    let rmls_accepted = rmls_rc_ok.unwrap_or(false);
-    // Invariant 2: rmls MUST reject EVERY negative test case!
+    // Invariant 2: rmls MUST reject with one of the exact expected RFC error variants!
+    let Err(err_str) = rc else {
+        panic!(
+            "RMLS ACCEPTED NEGATIVE CASE '{}' (suite {:#06x})! results={:?}",
+            outcome.name, outcome.suite, outcome.results
+        );
+    };
     assert!(
-        !rmls_accepted,
-        "RMLS ACCEPTED NEGATIVE CASE '{}' (suite {:#06x})! results={:?}",
-        outcome.name, outcome.suite, outcome.results
+        expected_rmls_errs.iter().any(|p| err_str.starts_with(p)),
+        "WRONG RMLS ERROR in '{}' (suite {:#06x}): got '{err_str}', expected one of {expected_rmls_errs:?}",
+        outcome.name,
+        outcome.suite
     );
 
     match policy {
@@ -392,7 +413,7 @@ fn verify_outcome(outcome: &NegOutcome, policy: ParityPolicy) {
             for (kind, res) in &outcome.results {
                 assert!(
                     res.is_err(),
-                    "DIFFERENTIAL DIVERGENCE in '{}' (suite {:#06x}): {} ACCEPTED while rmls REJECTED! results={:?}",
+                    "DIFFERENTIAL DIVERGENCE in '{}' (suite {:#06x}): {} ACCEPTED while rmls REJECTED ({err_str})! results={:?}",
                     outcome.name,
                     outcome.suite,
                     kind.name(),
@@ -401,25 +422,24 @@ fn verify_outcome(outcome: &NegOutcome, policy: ParityPolicy) {
             }
         }
         ParityPolicy::RmlsStricter {
-            openmls_may_accept,
-            mlsrs_may_accept,
+            openmls_accepts,
+            mlsrs_accepts,
             reason,
         } => {
-            if let Some(true) = openmls_ok {
-                assert!(
-                    openmls_may_accept,
-                    "UNEXPECTED OpenMLS ACCEPT in '{}' (suite {:#06x}): results={:?}",
+            if let Some(ok) = openmls_ok {
+                assert_eq!(
+                    ok, openmls_accepts,
+                    "STALE OR UNEXPECTED OpenMLS OUTCOME in '{}' (suite {:#06x}, reason: {reason}): got ok={ok}, expected {openmls_accepts}; results={:?}",
                     outcome.name, outcome.suite, outcome.results
                 );
             }
-            if let Some(true) = mlsrs_ok {
-                assert!(
-                    mlsrs_may_accept,
-                    "UNEXPECTED mls-rs ACCEPT in '{}' (suite {:#06x}): results={:?}",
+            if let Some(ok) = mlsrs_ok {
+                assert_eq!(
+                    ok, mlsrs_accepts,
+                    "STALE OR UNEXPECTED mls-rs OUTCOME in '{}' (suite {:#06x}, reason: {reason}): got ok={ok}, expected {mlsrs_accepts}; results={:?}",
                     outcome.name, outcome.suite, outcome.results
                 );
             }
-            let _ = reason;
         }
     }
 }
@@ -478,8 +498,9 @@ fn mutate_tree_in_group_info(
 
     let mut rng = NegRng(0x5160);
     let tbs = gi.encode_tbs().expect("gi tbs");
-    gi.signature = sign_with_label::<RustCryptoProvider>(cs, sig_seed, b"GroupInfoTBS", &tbs, &mut rng)
-        .expect("sign gi");
+    gi.signature =
+        sign_with_label::<RustCryptoProvider>(cs, sig_seed, b"GroupInfoTBS", &tbs, &mut rng)
+            .expect("sign gi");
 
     MlsMessage {
         version: ProtocolVersion::Mls10,
@@ -489,11 +510,13 @@ fn mutate_tree_in_group_info(
     .expect("encode gi")
 }
 
-/// Replace the first 1-byte TLS varint at `offset` (whose value < 64) with a non-minimal
-/// 2-byte encoding (`0x40, len`) per RFC 9420 §2.1.2.
+/// Replace the 1-byte TLS varint at `offset` (value < 64) with a non-minimal 2-byte encoding.
 fn make_non_minimal_varint_at(bytes: &[u8], offset: usize) -> Vec<u8> {
     let len = bytes[offset];
-    assert!(len < 64, "expected 1-byte varint at offset {offset}, got {len:#x}");
+    assert!(
+        len < 64,
+        "expected 1-byte varint at offset {offset}, got {len:#x}"
+    );
     let mut out = Vec::with_capacity(bytes.len() + 1);
     out.extend_from_slice(&bytes[..offset]);
     out.push(0x40);
@@ -502,32 +525,20 @@ fn make_non_minimal_varint_at(bytes: &[u8], offset: usize) -> Vec<u8> {
     out
 }
 
-/// Build a validly-signed, validly-AEAD-encrypted `PrivateMessage` (Application) with
-/// nonzero padding bytes after `FramedContentAuthData` (RFC 9420 §6.3.1).
-fn build_nonzero_padding_private_app(fix: &LiveFixture) -> Vec<u8> {
-    let mut rng = NegRng(0xBAD0_9AD0 ^ u64::from(fix.suite));
-    let content = FramedContent {
-        group_id: fix.snap.group_context.group_id.clone(),
-        epoch: fix.snap.group_context.epoch,
-        sender: Sender::Member(fix.snap.own_leaf),
-        authenticated_data: Vec::new(),
-        body: FramedContentBody::Application(b"hello-nonzero-pad".to_vec()),
-    };
-    let auth = sign_framed_content::<RustCryptoProvider>(
-        fix.cs,
-        WireFormat::PrivateMessage,
-        content,
-        Some(&fix.snap.group_context),
-        None,
-        &fix.committer.sig_seed,
-        &mut rng,
-    )
-    .expect("sign app");
-
+/// Seal any validly-signed `AuthenticatedContent` into a `PrivateMessage` with caller-chosen
+/// trailing `padding` bytes (use `&[]` for the positive control, nonzero bytes for RFC 9420 §6.3.1).
+fn seal_private_message_with_padding(
+    fix: &LiveFixture,
+    auth: &AuthenticatedContent,
+    padding: &[u8],
+    seed: u64,
+) -> Vec<u8> {
+    let mut rng = NegRng(seed);
+    let ct = auth.content.content_type();
     let (generation, gk, _plan) = fix
         .snap
         .secret_tree
-        .peek_send_key::<RustCryptoProvider>(fix.snap.own_leaf, ContentType::Application)
+        .peek_send_key::<RustCryptoProvider>(fix.snap.own_leaf, ct)
         .expect("peek send key");
     let mut reuse_guard = [0u8; 4];
     rng.fill_bytes(&mut reuse_guard);
@@ -535,19 +546,18 @@ fn build_nonzero_padding_private_app(fix: &LiveFixture) -> Vec<u8> {
 
     let mut pt = Writer::new();
     auth.content.body.encode_body(&mut pt).expect("body");
-    auth.auth
-        .encode_for(ContentType::Application, &mut pt)
-        .expect("auth");
-    // Append nonzero padding (RFC 9420 §6.3.1 requires ALL padding bytes to be 0x00!)
-    pt.write_bytes(&[0x00, 0x00, 0x01, 0x00]);
+    auth.auth.encode_for(ct, &mut pt).expect("auth");
+    pt.write_bytes(padding);
 
     let mut content_aad = Writer::new();
     content_aad
         .write_opaque(&fix.snap.group_context.group_id)
         .unwrap();
     content_aad.write_u64(fix.snap.group_context.epoch);
-    ContentType::Application.encode(&mut content_aad).unwrap();
-    content_aad.write_opaque(&[]).unwrap();
+    ct.encode(&mut content_aad).unwrap();
+    content_aad
+        .write_opaque(&auth.content.authenticated_data)
+        .unwrap();
 
     let ciphertext = RustCryptoProvider::aead_seal(
         fix.cs,
@@ -582,37 +592,85 @@ fn build_nonzero_padding_private_app(fix: &LiveFixture) -> Vec<u8> {
         .write_opaque(&fix.snap.group_context.group_id)
         .unwrap();
     sd_aad.write_u64(fix.snap.group_context.epoch);
-    ContentType::Application.encode(&mut sd_aad).unwrap();
+    ct.encode(&mut sd_aad).unwrap();
 
     let sd = SenderData {
         leaf_index: fix.snap.own_leaf,
         generation,
         reuse_guard,
     };
-    let sd_bytes = sd.to_bytes().unwrap();
     let encrypted_sender_data = RustCryptoProvider::aead_seal(
         fix.cs,
         sd_key.as_slice(),
         sd_nonce.as_slice(),
         sd_aad.as_slice(),
-        &sd_bytes,
+        &sd.to_bytes().unwrap(),
     )
     .expect("seal sd");
 
-    let pm = PrivateMessage {
-        group_id: fix.snap.group_context.group_id.clone(),
-        epoch: fix.snap.group_context.epoch,
-        content_type: ContentType::Application,
-        authenticated_data: Vec::new(),
-        encrypted_sender_data,
-        ciphertext,
-    };
     MlsMessage {
         version: ProtocolVersion::Mls10,
-        body: MlsMessageBody::PrivateMessage(Box::new(pm)),
+        body: MlsMessageBody::PrivateMessage(Box::new(PrivateMessage {
+            group_id: fix.snap.group_context.group_id.clone(),
+            epoch: fix.snap.group_context.epoch,
+            content_type: ct,
+            authenticated_data: auth.content.authenticated_data.clone(),
+            encrypted_sender_data,
+            ciphertext,
+        })),
     }
     .to_bytes()
     .expect("encode priv")
+}
+
+fn build_signed_private_app_auth(fix: &LiveFixture, seed: u64) -> AuthenticatedContent {
+    let mut rng = NegRng(seed);
+    let content = FramedContent {
+        group_id: fix.snap.group_context.group_id.clone(),
+        epoch: fix.snap.group_context.epoch,
+        sender: Sender::Member(fix.snap.own_leaf),
+        authenticated_data: Vec::new(),
+        body: FramedContentBody::Application(b"hello-private-app".to_vec()),
+    };
+    sign_framed_content::<RustCryptoProvider>(
+        fix.cs,
+        WireFormat::PrivateMessage,
+        content,
+        Some(&fix.snap.group_context),
+        None,
+        &fix.committer.sig_seed,
+        &mut rng,
+    )
+    .expect("sign app")
+}
+
+/// Extract the genuine `AuthenticatedContent` (with authentic `WireFormat::PrivateMessage`
+/// signature and confirmation_tag) from `fix.valid_priv_commit_wire` using a peer's view.
+fn extract_authentic_priv_commit_auth(fix: &LiveFixture) -> AuthenticatedContent {
+    let MlsMessage {
+        body: MlsMessageBody::PrivateMessage(pm),
+        ..
+    } = MlsMessage::from_bytes(&fix.valid_priv_commit_wire).unwrap()
+    else {
+        panic!("valid_priv_commit_wire not PrivateMessage");
+    };
+    // Unprotect with `own_leaf = 1` (a non-sender peer) so `unprotect_private_message_peek_fast`
+    // accepts leaf 0's handshake ratchet cleanly without burning anything.
+    let gc_bytes = fix.snap.group_context.to_bytes().unwrap();
+    let unprotected = unprotect_private_message_peek_fast::<RustCryptoProvider>(
+        fix.cs,
+        &pm,
+        &fix.snap.group_context.group_id,
+        fix.snap.group_context.epoch,
+        Some(&gc_bytes),
+        Some(&fix.snap.group_context),
+        |leaf| fix.snap.tree.leaf(leaf).map(|l| l.signature_key.as_slice()),
+        &fix.snap.secret_tree,
+        fix.snap.epoch_secrets.sender_data_secret.as_slice(),
+        Some(1),
+    )
+    .expect("unprotect baseline private commit");
+    unprotected.auth_content
 }
 
 /// Build a custom validly-signed KeyPackage with arbitrary field mutation before signing.
@@ -639,7 +697,11 @@ fn build_mutated_key_package(
         capabilities: Capabilities {
             versions: vec![ProtocolVersion::Mls10 as u16],
             cipher_suites: vec![0x0001, 0x0003, 0x0010, 0x0020],
-            extensions: vec![Extension::APP_DATA_DICTIONARY, Extension::LAST_RESORT_LEGACY, 0xff01],
+            extensions: vec![
+                Extension::APP_DATA_DICTIONARY,
+                Extension::LAST_RESORT_LEGACY,
+                0xff01,
+            ],
             proposals: vec![8, 9, 10],
             credentials: vec![Credential::BASIC_TYPE],
         },
@@ -681,81 +743,95 @@ fn build_mutated_key_package(
     .unwrap()
 }
 
-/// Build a fresh group + newly-generated invitees (one per implementation) and a valid Welcome
-/// whose encrypted GroupInfo can be mutated and re-encrypted cleanly for every invitee!
+struct WelcomeFixture {
+    cs: CipherSuite,
+    sig_seed: [u8; 32],
+    gc: GroupContext,
+    tree: RatchetTree,
+    added_members: Vec<(u32, KeyPackage)>,
+    valid_welcome: Vec<u8>,
+    invitees: Vec<Box<dyn InteropPeer>>,
+}
+
+impl WelcomeFixture {
+    fn build(suite: u16, seed_salt: u64) -> Self {
+        let cs = CipherSuite::from_u16(suite).expect("suite");
+        let kinds = target_kinds(suite);
+        let mut creator = RmlsPeer::<RustCryptoProvider>::new(
+            ImplKind::RmlsRustCrypto,
+            suite,
+            b"wel-creator",
+            40_000 + seed_salt,
+        );
+        creator.create_group(&format!("wel-{suite:04x}-{seed_salt}").into_bytes());
+
+        let mut helper = RmlsPeer::<RustCryptoProvider>::new(
+            ImplKind::RmlsRustCrypto,
+            suite,
+            b"wel-helper",
+            41_000 + seed_salt,
+        );
+        let helper_kp = helper.create_key_package();
+        let cb0 = creator.commit_add(&helper_kp, false);
+        helper.join_welcome(cb0.welcome_wire.as_ref().unwrap());
+        let cb_upd = creator.commit_update(false);
+        helper.process_commit(&cb_upd.commit_wire, false);
+
+        let mut invitees: Vec<Box<dyn InteropPeer>> = Vec::with_capacity(kinds.len());
+        let mut add_props: Vec<Proposal> = Vec::with_capacity(kinds.len());
+        let mut added_members: Vec<(u32, KeyPackage)> = Vec::with_capacity(kinds.len());
+        for (i, &k) in kinds.iter().enumerate() {
+            let mut peer = spawn_peer(
+                k,
+                suite,
+                format!("wel-joiner-{i}").as_bytes(),
+                42_000 + seed_salt * 100 + i as u64,
+            );
+            let kp_wire = peer.create_key_package();
+            let MlsMessage {
+                body: MlsMessageBody::KeyPackage(kp),
+                ..
+            } = MlsMessage::from_bytes(&kp_wire).unwrap()
+            else {
+                panic!("kp");
+            };
+            add_props.push(Proposal::Add(kp.clone()));
+            added_members.push((2 + i as u32, *kp));
+            invitees.push(peer);
+        }
+
+        let mut rng = NegRng(43_000 + seed_salt);
+        let g = creator.group.as_mut().unwrap();
+        let st = g
+            .create_commit(add_props, false, vec![], false, None, &|_| None, &mut rng)
+            .expect("welcome batch commit");
+        let valid_welcome = st.welcome.clone().expect("welcome");
+        g.merge_staged_commit(st).unwrap();
+
+        Self {
+            cs,
+            sig_seed: creator.sig_seed,
+            gc: g.group_context().clone(),
+            tree: g.tree().clone(),
+            added_members,
+            valid_welcome,
+            invitees,
+        }
+    }
+}
+
 fn test_welcome_mutation(
     suite: u16,
     name: &'static str,
     seed_salt: u64,
+    expected_rmls_errs: &[&str],
     policy: ParityPolicy,
-    mutate_welcome_wire: impl FnOnce(CipherSuite, &[u8; 32], &GroupContext, &RatchetTree, &[(u32, KeyPackage)], Vec<u8>) -> Vec<u8>,
+    mutate_welcome_wire: impl FnOnce(&WelcomeFixture) -> Vec<u8>,
 ) {
-    let cs = CipherSuite::from_u16(suite).expect("suite");
-    let kinds = target_kinds(suite);
-    let mut creator = RmlsPeer::<RustCryptoProvider>::new(
-        ImplKind::RmlsRustCrypto,
-        suite,
-        b"wel-creator",
-        40_000 + seed_salt,
-    );
-    creator.create_group(&format!("wel-{suite:04x}-{seed_salt}").into_bytes());
-
-    // Add one existing member & do an Update so the tree has populated parent hashes!
-    let mut helper = RmlsPeer::<RustCryptoProvider>::new(
-        ImplKind::RmlsRustCrypto,
-        suite,
-        b"wel-helper",
-        41_000 + seed_salt,
-    );
-    let helper_kp = helper.create_key_package();
-    let cb0 = creator.commit_add(&helper_kp, false);
-    helper.join_welcome(cb0.welcome_wire.as_ref().unwrap());
-    let cb_upd = creator.commit_update(false);
-    helper.process_commit(&cb_upd.commit_wire, false);
-
-    // Prepare fresh invitees (one per tested implementation)
-    let mut invitees: Vec<Box<dyn InteropPeer>> = Vec::with_capacity(kinds.len());
-    let mut add_props: Vec<Proposal> = Vec::with_capacity(kinds.len());
-    let mut kps_for_welcome: Vec<(u32, KeyPackage)> = Vec::with_capacity(kinds.len());
-    for (i, &k) in kinds.iter().enumerate() {
-        let mut peer = spawn_peer(
-            k,
-            suite,
-            format!("wel-joiner-{i}").as_bytes(),
-            42_000 + seed_salt * 100 + i as u64,
-        );
-        let kp_wire = peer.create_key_package();
-        let MlsMessage {
-            body: MlsMessageBody::KeyPackage(kp),
-            ..
-        } = MlsMessage::from_bytes(&kp_wire).unwrap()
-        else {
-            panic!("kp");
-        };
-        add_props.push(Proposal::Add(kp.clone()));
-        kps_for_welcome.push((2 + i as u32, *kp));
-        invitees.push(peer);
-    }
-
-    let mut rng = NegRng(43_000 + seed_salt);
-    let g = creator.group.as_mut().unwrap();
-    let st = g
-        .create_commit(add_props, false, vec![], false, None, &|_| None, &mut rng)
-        .expect("welcome batch commit");
-    let valid_welcome = st.welcome.clone().expect("welcome");
-    g.merge_staged_commit(st).unwrap();
-
-    let mutated = mutate_welcome_wire(
-        cs,
-        &creator.sig_seed,
-        g.group_context(),
-        g.tree(),
-        &kps_for_welcome,
-        valid_welcome,
-    );
-
-    let mut results = Vec::with_capacity(invitees.len());
-    for inv in &mut invitees {
+    let mut wf = WelcomeFixture::build(suite, seed_salt);
+    let mutated = mutate_welcome_wire(&wf);
+    let mut results = Vec::with_capacity(wf.invitees.len());
+    for inv in &mut wf.invitees {
         results.push((inv.kind(), inv.try_join_welcome(&mutated)));
     }
     verify_outcome(
@@ -764,34 +840,30 @@ fn test_welcome_mutation(
             suite,
             results,
         },
+        expected_rmls_errs,
         policy,
     );
 }
 
-/// Re-encrypt a mutated `GroupInfo` into a cryptographically valid `Welcome` for all invitees
-/// (using a freshly derived valid `EpochSecrets` + real HPKE encryption + valid `GroupInfo` sig!).
+/// Re-encrypt a (possibly mutated) `GroupInfo` into a cryptographically valid `Welcome`.
 fn build_reencrypted_welcome(
-    cs: CipherSuite,
-    sig_seed: &[u8; 32],
-    gc: &GroupContext,
-    tree: &RatchetTree,
-    added_members: &[(u32, KeyPackage)],
+    wf: &WelcomeFixture,
     mutate_gi: impl FnOnce(&mut GroupInfo),
 ) -> Vec<u8> {
     let mut rng = NegRng(0x5EED_CAFE);
-    let mut init_secret = vec![0u8; cs.hash_len()];
-    let mut commit_secret = vec![0u8; cs.hash_len()];
-    let zero_psk = vec![0u8; cs.hash_len()];
+    let mut init_secret = vec![0u8; wf.cs.hash_len()];
+    let mut commit_secret = vec![0u8; wf.cs.hash_len()];
+    let zero_psk = vec![0u8; wf.cs.hash_len()];
     rng.fill_bytes(&mut init_secret);
     rng.fill_bytes(&mut commit_secret);
 
     let mut gi = GroupInfo {
-        group_context: gc.clone(),
+        group_context: wf.gc.clone(),
         extensions: vec![Extension {
             extension_type: Extension::RATCHET_TREE,
-            extension_data: tree.encode_wire().unwrap(),
+            extension_data: wf.tree.encode_wire().unwrap(),
         }],
-        confirmation_tag: vec![0u8; cs.hash_len()],
+        confirmation_tag: vec![0u8; wf.cs.hash_len()],
         signer: 0,
         signature: Vec::new(),
     };
@@ -799,7 +871,7 @@ fn build_reencrypted_welcome(
 
     let gc_bytes = gi.group_context.to_bytes().unwrap();
     let epoch_secrets = EpochSecrets::derive::<RustCryptoProvider>(
-        cs,
+        wf.cs,
         &init_secret,
         &commit_secret,
         &zero_psk,
@@ -807,21 +879,26 @@ fn build_reencrypted_welcome(
     )
     .unwrap();
     gi.confirmation_tag = rmls::key_schedule::compute_confirmation_tag::<RustCryptoProvider>(
-        cs,
+        wf.cs,
         epoch_secrets.confirmation_key.as_slice(),
         &gi.group_context.confirmed_transcript_hash,
     )
     .unwrap();
     let tbs = gi.encode_tbs().unwrap();
-    gi.signature = sign_with_label::<RustCryptoProvider>(cs, sig_seed, b"GroupInfoTBS", &tbs, &mut rng)
-        .unwrap();
+    gi.signature = sign_with_label::<RustCryptoProvider>(
+        wf.cs,
+        &wf.sig_seed,
+        b"GroupInfoTBS",
+        &tbs,
+        &mut rng,
+    )
+    .unwrap();
 
-    // Note: no path_secret needed because we only test GroupInfo validation after decrypt!
     let welcome = make_welcome::<RustCryptoProvider>(
-        cs,
+        wf.cs,
         &gi,
         &epoch_secrets,
-        added_members,
+        &wf.added_members,
         0,
         &[],
         &[],
@@ -853,10 +930,11 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
     };
 
     // =========================================================================
-    // 0. Positive Controls: prove unmutated baseline artifacts are ACCEPTED by
-    //    every implementation before testing mutated variants!
+    // 0. Positive Controls: prove EVERY baseline artifact AND EVERY hand-built
+    //    builder (with no-op mutation / zero padding) is ACCEPTED by all stacks!
     // =========================================================================
     {
+        // 0a. Baseline App + Public Commit
         let mut fix = LiveFixture::build(suite, next_salt());
         for t in &mut fix.targets {
             assert!(
@@ -870,6 +948,32 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
                 t.kind().name()
             );
         }
+
+        // 0b. Hand-built PrivateMessage App (zero padding)
+        let mut fix_papp = LiveFixture::build(suite, next_salt());
+        let auth_app = build_signed_private_app_auth(&fix_papp, 0x0A01);
+        let zero_pad_app = seal_private_message_with_padding(&fix_papp, &auth_app, &[], 0x0A02);
+        for t in &mut fix_papp.targets {
+            assert!(
+                t.try_process_message(&zero_pad_app).is_ok(),
+                "positive control hand-built zero-pad PrivateMessage App failed on {} (suite {suite:#06x})",
+                t.kind().name()
+            );
+        }
+
+        // 0c. Hand-built PrivateMessage Commit (zero padding)
+        let mut fix_pcom = LiveFixture::build(suite, next_salt());
+        let auth_com = extract_authentic_priv_commit_auth(&fix_pcom);
+        let zero_pad_com = seal_private_message_with_padding(&fix_pcom, &auth_com, &[], 0x0A03);
+        for t in &mut fix_pcom.targets {
+            assert!(
+                t.try_process_message(&zero_pad_com).is_ok(),
+                "positive control hand-built zero-pad PrivateMessage Commit failed on {} (suite {suite:#06x})",
+                t.kind().name()
+            );
+        }
+
+        // 0d. Baseline GroupInfo + ExternalJoin on fresh outsiders
         let fix_gi = LiveFixture::build(suite, next_salt());
         for (i, &k) in target_kinds(suite).iter().enumerate() {
             let mut outsider = spawn_peer(
@@ -884,59 +988,27 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
                 outsider.kind().name()
             );
         }
+
+        // 0e. Hand-built KeyPackage (no-op mutation)
         let mut fix_kp = LiveFixture::build(suite, next_salt());
+        let noop_kp = build_mutated_key_package(cs, 91_500, |_| {});
         for t in &mut fix_kp.targets {
             assert!(
-                t.try_commit_add(&fix_kp.valid_kp_wire).is_ok(),
-                "positive control valid_kp_wire failed on {} (suite {suite:#06x})",
+                t.try_commit_add(&noop_kp).is_ok(),
+                "positive control build_mutated_key_package(noop) failed on {} (suite {suite:#06x})",
                 t.kind().name()
             );
         }
-        // Positive control for Welcome: unmutated Welcome MUST be accepted by all invitees!
-        {
-            let kinds = target_kinds(suite);
-            let mut creator = RmlsPeer::<RustCryptoProvider>::new(
-                ImplKind::RmlsRustCrypto,
-                suite,
-                b"pos-wel-creator",
-                92_000,
+
+        // 0f. Hand-built Welcome (build_reencrypted_welcome with no-op mutation)
+        let mut wf = WelcomeFixture::build(suite, next_salt());
+        let noop_welcome = build_reencrypted_welcome(&wf, |_| {});
+        for inv in &mut wf.invitees {
+            assert!(
+                inv.try_join_welcome(&noop_welcome).is_ok(),
+                "positive control build_reencrypted_welcome(noop) failed on {} (suite {suite:#06x})",
+                inv.kind().name()
             );
-            creator.create_group(&format!("pos-wel-{suite:04x}").into_bytes());
-            let mut invitees: Vec<Box<dyn InteropPeer>> = Vec::with_capacity(kinds.len());
-            let mut add_props: Vec<Proposal> = Vec::with_capacity(kinds.len());
-            for (i, &k) in kinds.iter().enumerate() {
-                let mut peer = spawn_peer(
-                    k,
-                    suite,
-                    format!("pos-wel-joiner-{i}").as_bytes(),
-                    93_000 + i as u64,
-                );
-                let kp_wire = peer.create_key_package();
-                let MlsMessage {
-                    body: MlsMessageBody::KeyPackage(kp),
-                    ..
-                } = MlsMessage::from_bytes(&kp_wire).unwrap()
-                else {
-                    panic!("kp");
-                };
-                add_props.push(Proposal::Add(kp));
-                invitees.push(peer);
-            }
-            let mut rng = NegRng(94_000);
-            let st = creator
-                .group
-                .as_mut()
-                .unwrap()
-                .create_commit(add_props, false, vec![], false, None, &|_| None, &mut rng)
-                .unwrap();
-            let valid_welcome = st.welcome.clone().unwrap();
-            for inv in &mut invitees {
-                assert!(
-                    inv.try_join_welcome(&valid_welcome).is_ok(),
-                    "positive control valid_welcome failed on {} (suite {suite:#06x})",
-                    inv.kind().name()
-                );
-            }
         }
     }
 
@@ -951,6 +1023,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire.push(0x00);
         verify_outcome(
             &fix.eval_on_targets("wire_trailing_garbage_commit", TargetOp::ProcessMessage, &wire),
+            &["TrailingData"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -963,6 +1036,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire.push(0xFF);
         verify_outcome(
             &fix.eval_on_targets("wire_trailing_garbage_app", TargetOp::ProcessMessage, &wire),
+            &["TrailingData"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -975,6 +1049,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire.push(0x42);
         verify_outcome(
             &fix.eval_on_targets("wire_trailing_garbage_kp", TargetOp::CommitAdd, &wire),
+            &["TrailingData"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -987,6 +1062,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire.push(0x55);
         verify_outcome(
             &fix.eval_on_targets("wire_trailing_garbage_group_info", TargetOp::ExternalJoin, &wire),
+            &["TrailingData", "UnsupportedCipherSuite"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -997,35 +1073,35 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         suite,
         "wire_trailing_garbage_welcome",
         next_salt(),
+        &["TrailingData", "UnsupportedCipherSuite", "UnexpectedEof"],
         ParityPolicy::AllReject,
-        |_, _, _, _, _, mut w| {
+        |wf| {
+            let mut w = wf.valid_welcome.clone();
             w.push(0xAA);
             w
         },
     );
     count += 1;
 
-    // 6. Non-minimal TLS varint on PublicMessage Commit group_id (offset 4: version[2] + wf[2])
+    // 6. Non-minimal TLS varint on PublicMessage Commit group_id (RFC 9420 §2.1.2)
     {
         let fix = LiveFixture::build(suite, next_salt());
         let wire = make_non_minimal_varint_at(&fix.valid_commit_wire, 4);
         verify_outcome(
             &fix.eval_on_targets("wire_non_minimal_varint_commit", TargetOp::ProcessMessage, &wire),
+            &["NonMinimalVarint"],
             ParityPolicy::AllReject,
         );
         count += 1;
     }
 
-    // 7. Non-minimal TLS varint on KeyPackage init_key (offset 8: version[2]+wf[2]+kp.ver[2]+kp.cs[2])
-    // Note: for PQ suites init_key is > 63 bytes (1216 bytes), so mutate a short opaque field instead
-    // (for classical suites init_key is 32 bytes; for PQ suites use 4-byte non-minimal varint on init_key!).
+    // 7. Non-minimal TLS varint on KeyPackage init_key
     {
         let fix = LiveFixture::build(suite, next_salt());
         let raw = &fix.valid_kp_wire;
         let wire = if raw[8] < 64 {
             make_non_minimal_varint_at(raw, 8)
         } else {
-            // 2-byte varint `0x40..` -> promote to non-minimal 4-byte varint `0x80 0x00 hi lo`
             let len = (((raw[8] & 0x3f) as u32) << 8) | (raw[9] as u32);
             let mut out = Vec::with_capacity(raw.len() + 2);
             out.extend_from_slice(&raw[..8]);
@@ -1035,6 +1111,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         };
         verify_outcome(
             &fix.eval_on_targets("wire_non_minimal_varint_kp", TargetOp::CommitAdd, &wire),
+            &["NonMinimalVarint"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1047,6 +1124,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire.truncate(wire.len().saturating_sub(4));
         verify_outcome(
             &fix.eval_on_targets("wire_truncated_commit", TargetOp::ProcessMessage, &wire),
+            &["UnexpectedEof"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1059,6 +1137,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire[1] = 0x02;
         verify_outcome(
             &fix.eval_on_targets("wire_wrong_protocol_version", TargetOp::ProcessMessage, &wire),
+            &["UnsupportedProtocolVersion"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1071,6 +1150,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire[3] = 0x02;
         verify_outcome(
             &fix.eval_on_targets("wire_wrong_wire_format_priv_tag", TargetOp::ProcessMessage, &wire),
+            &["UnsupportedContentType", "UnexpectedEof", "TrailingData", "NonMinimalVarint", "InvalidVarintPrefix", "LimitExceeded"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1083,6 +1163,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         wire[3] = 0x99;
         verify_outcome(
             &fix.eval_on_targets("wire_wrong_wire_format_unknown", TargetOp::ProcessMessage, &wire),
+            &["UnsupportedWireFormat"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1103,12 +1184,13 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
             authenticated_data: vec![],
             body: FramedContentBody::Commit(Box::new(Commit {
                 proposals: vec![],
-                path: None,
+                path: Some(fix.baseline_update_path()),
             })),
         };
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("msg_wrong_epoch_future", TargetOp::ProcessMessage, &wire),
+            &["InvalidEpoch"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1120,6 +1202,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.stale_commit_wire.clone();
         verify_outcome(
             &fix.eval_on_targets("msg_wrong_epoch_stale", TargetOp::ProcessMessage, &wire),
+            &["InvalidEpoch"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1136,12 +1219,13 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
             authenticated_data: vec![],
             body: FramedContentBody::Commit(Box::new(Commit {
                 proposals: vec![],
-                path: None,
+                path: Some(fix.baseline_update_path()),
             })),
         };
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("msg_wrong_group_id", TargetOp::ProcessMessage, &wire),
+            &["GroupIdMismatch"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1167,6 +1251,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("msg_invalid_signature_commit", TargetOp::ProcessMessage, &wire),
+            &["InvalidSignature"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1191,6 +1276,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("msg_invalid_membership_tag", TargetOp::ProcessMessage, &wire),
+            &["InvalidMac"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1216,6 +1302,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("msg_tampered_confirmation_tag", TargetOp::ProcessMessage, &wire),
+            &["InvalidMac"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1235,6 +1322,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_raw(content, None, &mut rng);
         verify_outcome(
             &fix.eval_on_targets("msg_public_application_forbidden", TargetOp::ProcessMessage, &wire),
+            &["InvalidProposal"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1243,9 +1331,11 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
     // 19. PrivateMessage Application with NONZERO padding bytes (RFC 9420 §6.3.1!)
     {
         let fix = LiveFixture::build(suite, next_salt());
-        let wire = build_nonzero_padding_private_app(&fix);
+        let auth = build_signed_private_app_auth(&fix, 0xBAD0_9AD0 ^ u64::from(suite));
+        let wire = seal_private_message_with_padding(&fix, &auth, &[0x00, 0x00, 0x01, 0x00], 19);
         verify_outcome(
             &fix.eval_on_targets("priv_nonzero_padding_app", TargetOp::ProcessMessage, &wire),
+            &["NonzeroPadding"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1271,6 +1361,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("priv_tampered_ciphertext", TargetOp::ProcessMessage, &wire),
+            &["DecryptionFailed"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1295,6 +1386,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("priv_tampered_sender_data", TargetOp::ProcessMessage, &wire),
+            &["DecryptionFailed"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1304,13 +1396,12 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
     {
         let mut fix = LiveFixture::build(suite, next_salt());
         let wire = fix.valid_app_wire.clone();
-        // First delivery MUST succeed on every target
         for t in &mut fix.targets {
             assert_eq!(t.decrypt_app(&wire), b"baseline-app-payload");
         }
-        // Second delivery MUST fail on every target!
         verify_outcome(
             &fix.eval_on_targets("priv_app_replay", TargetOp::ProcessMessage, &wire),
+            &["GenerationAlreadyConsumed"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1318,7 +1409,8 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
 
     // =========================================================================
     // C. RFC 9420 §12 Commit & Proposal Semantic Mutations (11 cases)
-    //    (ALL validly signed + validly membership-MACed!)
+    //    (Validly signed, validly membership-MACed, AND carrying a real
+    //    UpdatePath where required so semantic checks fire — never MissingUpdatePath!)
     // =========================================================================
 
     // 23. Duplicate Remove proposals for the same leaf in one Commit
@@ -1330,7 +1422,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
                 ProposalOrRef::Proposal(Box::new(Proposal::Remove(1))),
                 ProposalOrRef::Proposal(Box::new(Proposal::Remove(1))),
             ],
-            path: None,
+            path: Some(fix.baseline_update_path()),
         };
         let content = FramedContent {
             group_id: fix.snap.group_context.group_id.clone(),
@@ -1342,6 +1434,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_duplicate_remove_proposals", TargetOp::ProcessMessage, &wire),
+            &["ConflictingProposals"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1375,6 +1468,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_duplicate_add_proposals", TargetOp::ProcessMessage, &wire),
+            &["DuplicateKeyInTree", "ConflictingProposals"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1384,19 +1478,6 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
     {
         let mut fix = LiveFixture::build(suite, next_salt());
         let mut rng = NegRng(25);
-        // Peer 1 (rmls-rc) issues a real Update proposal; all targets queue it
-        // Use committer's cloned leaf 0? No: committer cannot commit own Update, so let's have
-        // targets[0] (which is rmls-rc at leaf 1) issue a real Update proposal, deliver it to
-        // targets[1..], and have committer (leaf 0) reference it AND Remove(1) in one Commit!
-        // Even simpler: have a temporary rmls peer? No, leaf 1 IS targets[0], and we can construct
-        // a real Update proposal from committer (leaf 0) AND Remove(0) — Wait: both are invalid,
-        // so let's instead create a separate fixture where leaf 1 is an RmlsPeer we also keep!
-        // Here targets[0] IS RmlsPeer<RustCryptoProvider>, so let's build a real Update proposal
-        // from leaf 1 by spawning a helper group? Actually even cleaner: targets already includes
-        // committer's peers. Let's have committer propose an Add? No, we want Update + Remove on
-        // the SAME non-committer leaf! Let's build a 5-member fixture where leaf 1 is a helper
-        // RmlsPeer, leaf 1 issues `propose_update`, every target processes it, and committer
-        // builds a validly-signed Commit referencing that Update + inline Remove(1)!
         let mut helper = RmlsPeer::<RustCryptoProvider>::new(
             ImplKind::RmlsRustCrypto,
             suite,
@@ -1411,11 +1492,17 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         helper.join_welcome(cb_h.welcome_wire.as_ref().unwrap());
         let helper_leaf = helper.own_leaf();
 
-        // Refresh snapshot after adding helper
         let mac_key = [0x42u8; 32];
         let snap_bytes = fix.committer.group.as_ref().unwrap().snapshot(&mac_key).unwrap();
-        fix.snap = decode_snapshot::<RustCryptoProvider>(snap_bytes.as_slice(), &mac_key, None, 0)
+        fix.snap =
+            decode_snapshot::<RustCryptoProvider>(snap_bytes.as_slice(), &mac_key, None, 0).unwrap();
+
+        // Build a fresh baseline commit at the new epoch so UpdatePath matches the new tree!
+        let mut cloned = fix.committer.group.as_ref().unwrap().clone();
+        let st_base = cloned
+            .create_commit(vec![], false, vec![], false, None, &|_| None, &mut rng)
             .unwrap();
+        fix.valid_commit_wire = st_base.commit_message.unwrap();
 
         let (upd_wire, upd_ref) = helper
             .group
@@ -1432,7 +1519,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
                 ProposalOrRef::Reference(upd_ref),
                 ProposalOrRef::Proposal(Box::new(Proposal::Remove(helper_leaf))),
             ],
-            path: None,
+            path: Some(fix.baseline_update_path()),
         };
         let content = FramedContent {
             group_id: fix.snap.group_context.group_id.clone(),
@@ -1444,6 +1531,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_remove_and_update_conflict", TargetOp::ProcessMessage, &wire),
+            &["ConflictingProposals"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1455,7 +1543,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let mut rng = NegRng(26);
         let commit = Commit {
             proposals: vec![ProposalOrRef::Proposal(Box::new(Proposal::Remove(0)))],
-            path: None,
+            path: Some(fix.baseline_update_path()),
         };
         let content = FramedContent {
             group_id: fix.snap.group_context.group_id.clone(),
@@ -1467,6 +1555,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_self_remove_conflict", TargetOp::ProcessMessage, &wire),
+            &["ConflictingProposals"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1483,12 +1572,13 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
             authenticated_data: vec![],
             body: FramedContentBody::Commit(Box::new(Commit {
                 proposals: vec![],
-                path: None,
+                path: Some(fix.baseline_update_path()),
             })),
         };
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_invalid_sender_leaf_oob", TargetOp::ProcessMessage, &wire),
+            &["InvalidSender"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1512,6 +1602,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_remove_missing_update_path", TargetOp::ProcessMessage, &wire),
+            &["MissingUpdatePath"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1550,13 +1641,14 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
             )
             .unwrap();
         }
-        let wire = fix.sign_and_mac_public_msg(
-            pm.content,
-            pm.auth.confirmation_tag,
-            &mut rng,
-        );
+        let wire = fix.sign_and_mac_public_msg(pm.content, pm.auth.confirmation_tag, &mut rng);
         verify_outcome(
-            &fix.eval_on_targets("commit_tampered_update_path_parent_hash", TargetOp::ProcessMessage, &wire),
+            &fix.eval_on_targets(
+                "commit_tampered_update_path_parent_hash",
+                TargetOp::ProcessMessage,
+                &wire,
+            ),
+            &["InvalidParentHash"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1570,7 +1662,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
             proposals: vec![ProposalOrRef::Proposal(Box::new(Proposal::ExternalInit(
                 vec![0x11; 32],
             )))],
-            path: None,
+            path: Some(fix.baseline_update_path()),
         };
         let content = FramedContent {
             group_id: fix.snap.group_context.group_id.clone(),
@@ -1582,6 +1674,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_member_with_external_init", TargetOp::ProcessMessage, &wire),
+            &["ExternalCommitError"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1602,7 +1695,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
                 ProposalOrRef::Proposal(Box::new(reinit)),
                 ProposalOrRef::Proposal(Box::new(Proposal::Remove(1))),
             ],
-            path: None,
+            path: Some(fix.baseline_update_path()),
         };
         let content = FramedContent {
             group_id: fix.snap.group_context.group_id.clone(),
@@ -1614,12 +1707,13 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_reinit_with_other_proposal", TargetOp::ProcessMessage, &wire),
+            &["ConflictingProposals"],
             ParityPolicy::AllReject,
         );
         count += 1;
     }
 
-    // 32. Remove proposal targeting an out-of-bounds leaf index (validly signed & MACed!)
+    // 32. Standalone Remove(99) proposal targeting out-of-bounds leaf
     {
         let fix = LiveFixture::build(suite, next_salt());
         let mut rng = NegRng(32);
@@ -1633,9 +1727,10 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, None, &mut rng);
         verify_outcome(
             &fix.eval_on_targets("proposal_remove_oob_leaf", TargetOp::ProcessMessage, &wire),
+            &["InvalidProposal"],
             ParityPolicy::RmlsStricter {
-                openmls_may_accept: true,
-                mlsrs_may_accept: true,
+                openmls_accepts: true,
+                mlsrs_accepts: true,
                 reason: "RFC 9420 §12.1.3: rmls eagerly validates Remove target bounds on proposal receipt; OpenMLS and mls-rs defer bounds checks to Commit processing (covered by commit_remove_oob_leaf)",
             },
         );
@@ -1674,10 +1769,15 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         };
         let wire = fix.sign_and_mac_public_msg(content, None, &mut rng);
         verify_outcome(
-            &fix.eval_on_targets("proposal_update_wrong_leaf_source", TargetOp::ProcessMessage, &wire),
+            &fix.eval_on_targets(
+                "proposal_update_wrong_leaf_source",
+                TargetOp::ProcessMessage,
+                &wire,
+            ),
+            &["InvalidLeafNode"],
             ParityPolicy::RmlsStricter {
-                openmls_may_accept: false,
-                mlsrs_may_accept: true,
+                openmls_accepts: false,
+                mlsrs_accepts: true,
                 reason: "RFC 9420 §12.1.2/§7.2: rmls and OpenMLS reject Update with KeyPackage LeafNodeSource at proposal receipt; mls-rs 0.58 defers leaf source validation to Commit",
             },
         );
@@ -1707,7 +1807,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
             panic!("pm");
         };
         if let FramedContentBody::Commit(ref mut c) = pm.content.body {
-            c.proposals.clear(); // strip ExternalInit!
+            c.proposals.clear();
         }
         let auth = sign_framed_content::<RustCryptoProvider>(
             cs,
@@ -1730,7 +1830,12 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .to_bytes()
         .unwrap();
         verify_outcome(
-            &fix.eval_on_targets("ext_commit_missing_external_init", TargetOp::ProcessMessage, &wire),
+            &fix.eval_on_targets(
+                "ext_commit_missing_external_init",
+                TargetOp::ProcessMessage,
+                &wire,
+            ),
+            &["ExternalCommitError"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1755,7 +1860,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
             panic!("pm");
         };
         if let FramedContentBody::Commit(ref mut c) = pm.content.body {
-            c.path = None; // strip UpdatePath!
+            c.path = None;
         }
         let auth = sign_framed_content::<RustCryptoProvider>(
             cs,
@@ -1779,6 +1884,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("ext_commit_missing_update_path", TargetOp::ProcessMessage, &wire),
+            &["ExternalCommitError", "MissingUpdatePath"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1813,6 +1919,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("group_info_bad_tree_hash", TargetOp::ExternalJoin, &wire),
+            &["InvalidTreeHash"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1827,7 +1934,6 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
             &fix.committer.sig_seed,
             true,
             |nodes| {
-                // Find the first non-blank ParentNode and corrupt its parent_hash!
                 let p = nodes
                     .iter_mut()
                     .filter_map(|o| match o.as_mut() {
@@ -1845,13 +1951,13 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         );
         verify_outcome(
             &fix.eval_on_targets("group_info_bad_parent_hash", TargetOp::ExternalJoin, &wire),
+            &["InvalidParentHash"],
             ParityPolicy::AllReject,
         );
         count += 1;
     }
 
-    // 38. GroupInfo with tampered unmerged_leaves in RatchetTree (leaf outside parent's subtree,
-    //     strictly ascending so wire decode succeeds, with tree_hash recomputed + valid sig!)
+    // 38. GroupInfo with tampered unmerged_leaves in RatchetTree (recomputed tree_hash + valid sig!)
     {
         let fix = LiveFixture::build(suite, next_salt());
         let wire = mutate_tree_in_group_info(
@@ -1860,8 +1966,6 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
             &fix.committer.sig_seed,
             true,
             |nodes| {
-                // Node index 1 is the parent of leaves {0, 1}. Injecting leaf 2 (which is outside
-                // node 1's subtree!) violates RFC 9420 §7.8 while remaining strictly ascending.
                 let Some(Some(Node::Parent(p))) = nodes.get_mut(1) else {
                     panic!("fixture must have populated parent at node 1");
                 };
@@ -1872,7 +1976,12 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
             },
         );
         verify_outcome(
-            &fix.eval_on_targets("group_info_tampered_unmerged_leaves", TargetOp::ExternalJoin, &wire),
+            &fix.eval_on_targets(
+                "group_info_tampered_unmerged_leaves",
+                TargetOp::ExternalJoin,
+                &wire,
+            ),
+            &["InvalidUnmergedLeaves"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1908,6 +2017,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("group_info_missing_external_pub", TargetOp::ExternalJoin, &wire),
+            &["ExternalCommitError"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1929,6 +2039,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = other.create_key_package();
         verify_outcome(
             &fix.eval_on_targets("kp_mismatched_cipher_suite", TargetOp::CommitAdd, &wire),
+            &["CipherSuiteMismatch"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1942,16 +2053,17 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_bad_capabilities_missing_suite", TargetOp::CommitAdd, &wire),
+            &["InvalidLeafNode"],
             ParityPolicy::RmlsStricter {
-                openmls_may_accept: false,
-                mlsrs_may_accept: true,
+                openmls_accepts: false,
+                mlsrs_accepts: true,
                 reason: "RFC 9420 §7.2/§12.1.1: rmls and OpenMLS enforce leaf_node.capabilities.cipher_suites contains group suite; mls-rs 0.58 does not enforce this on add_member",
             },
         );
         count += 1;
     }
 
-    // 42. KeyPackage expired lifetime (not_before=1000, not_after=2000)
+    // 42. KeyPackage expired lifetime
     {
         let fix = LiveFixture::build(suite, next_salt());
         let wire = build_mutated_key_package(cs, 70_042, |kp| {
@@ -1962,6 +2074,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_expired_lifetime", TargetOp::CommitAdd, &wire),
+            &["ExpiredLifetime"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -1979,12 +2092,13 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_inverted_lifetime", TargetOp::CommitAdd, &wire),
+            &["ExpiredLifetime"],
             ParityPolicy::AllReject,
         );
         count += 1;
     }
 
-    // 44. KeyPackage init_key == leaf_node.encryption_key (RFC 9420 §10.1 MUST be distinct!)
+    // 44. KeyPackage init_key == leaf_node.encryption_key (RFC 9420 §10.1!)
     {
         let fix = LiveFixture::build(suite, next_salt());
         let wire = build_mutated_key_package(cs, 70_044, |kp| {
@@ -1992,6 +2106,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_init_key_equals_enc_key", TargetOp::CommitAdd, &wire),
+            &["InvalidKeyPackage"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2005,6 +2120,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_wrong_leaf_source", TargetOp::CommitAdd, &wire),
+            &["InvalidKeyPackage"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2029,6 +2145,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("kp_invalid_signature", TargetOp::CommitAdd, &wire),
+            &["InvalidSignature"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2039,12 +2156,13 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         suite,
         "welcome_mismatched_cipher_suite",
         next_salt(),
+        &["CipherSuiteMismatch"],
         ParityPolicy::AllReject,
-        |_, _, _, _, _, w| {
+        |wf| {
             let MlsMessage {
                 body: MlsMessageBody::Welcome(mut wel),
                 ..
-            } = MlsMessage::from_bytes(&w).unwrap()
+            } = MlsMessage::from_bytes(&wf.valid_welcome).unwrap()
             else {
                 panic!("wel");
             };
@@ -2064,12 +2182,13 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         suite,
         "welcome_corrupted_encrypted_group_secrets",
         next_salt(),
+        &["DecryptionFailed"],
         ParityPolicy::AllReject,
-        |_, _, _, _, _, w| {
+        |wf| {
             let MlsMessage {
                 body: MlsMessageBody::Welcome(mut wel),
                 ..
-            } = MlsMessage::from_bytes(&w).unwrap()
+            } = MlsMessage::from_bytes(&wf.valid_welcome).unwrap()
             else {
                 panic!("wel");
             };
@@ -2092,12 +2211,13 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         suite,
         "welcome_corrupted_encrypted_group_info",
         next_salt(),
+        &["DecryptionFailed"],
         ParityPolicy::AllReject,
-        |_, _, _, _, _, w| {
+        |wf| {
             let MlsMessage {
                 body: MlsMessageBody::Welcome(mut wel),
                 ..
-            } = MlsMessage::from_bytes(&w).unwrap()
+            } = MlsMessage::from_bytes(&wf.valid_welcome).unwrap()
             else {
                 panic!("wel");
             };
@@ -2118,9 +2238,10 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         suite,
         "welcome_bad_tree_hash",
         next_salt(),
+        &["InvalidTreeHash"],
         ParityPolicy::AllReject,
-        |cs, sig_seed, gc, tree, added, _| {
-            build_reencrypted_welcome(cs, sig_seed, gc, tree, added, |gi| {
+        |wf| {
+            build_reencrypted_welcome(wf, |gi| {
                 gi.group_context.tree_hash[0] ^= 0xFF;
             })
         },
@@ -2128,14 +2249,15 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
     count += 1;
 
     // 51. Welcome with validly HPKE-encrypted & signed GroupInfo carrying a BAD parent_hash
-    //     in RatchetTree (with tree_hash RECOMPUTED so tree_hash passes and parent-hash check catches it!)
+    //     in RatchetTree (with tree_hash RECOMPUTED so parent-hash check MUST catch it!)
     test_welcome_mutation(
         suite,
         "welcome_bad_parent_hash",
         next_salt(),
+        &["InvalidParentHash"],
         ParityPolicy::AllReject,
-        |cs, sig_seed, gc, tree, added, _| {
-            build_reencrypted_welcome(cs, sig_seed, gc, tree, added, |gi| {
+        |wf| {
+            build_reencrypted_welcome(wf, |gi| {
                 let rt_ext = gi
                     .extensions
                     .iter_mut()
@@ -2156,7 +2278,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
                     .next()
                     .expect("populated parent node");
                 if p.parent_hash.is_empty() {
-                    p.parent_hash = vec![0xDE; cs.hash_len()];
+                    p.parent_hash = vec![0xDE; wf.cs.hash_len()];
                 } else {
                     p.parent_hash[0] ^= 0xFF;
                 }
@@ -2164,7 +2286,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
                 rt_ext.extension_data = mutated_wire.clone();
                 let mut mt = RatchetTree::decode_wire(&mutated_wire).unwrap();
                 gi.group_context.tree_hash = mt
-                    .compute_and_cache_tree_hash::<RustCryptoProvider>(cs)
+                    .compute_and_cache_tree_hash::<RustCryptoProvider>(wf.cs)
                     .unwrap();
             })
         },
@@ -2175,13 +2297,13 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
     // F. Additional Adversarial RFC 9420 Semantic Cases (12 cases -> 63 total)
     // =========================================================================
 
-    // 52. Inline Remove(99) inside a Commit (ALL implementations MUST reject at Commit time!)
+    // 52. Inline Remove(99) inside a Commit WITH real UpdatePath (ALL stacks MUST reject on OOB Remove!)
     {
         let fix = LiveFixture::build(suite, next_salt());
         let mut rng = NegRng(52);
         let commit = Commit {
             proposals: vec![ProposalOrRef::Proposal(Box::new(Proposal::Remove(99)))],
-            path: None,
+            path: Some(fix.baseline_update_path()),
         };
         let content = FramedContent {
             group_id: fix.snap.group_context.group_id.clone(),
@@ -2193,12 +2315,13 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_remove_oob_leaf", TargetOp::ProcessMessage, &wire),
+            &["NodeOutOfBounds"],
             ParityPolicy::AllReject,
         );
         count += 1;
     }
 
-    // 53. Commit adding KeyPackage that reuses an existing member's signature_key (RFC 9420 §7.3!)
+    // 53. Commit adding KeyPackage reusing an existing member's signature_key (RFC 9420 §7.3!)
     {
         let fix = LiveFixture::build(suite, next_salt());
         let existing_sig_key = fix.snap.tree.leaf(0).unwrap().signature_key.clone();
@@ -2217,7 +2340,11 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
             capabilities: Capabilities {
                 versions: vec![ProtocolVersion::Mls10 as u16],
                 cipher_suites: vec![0x0001, 0x0003, 0x0010, 0x0020],
-                extensions: vec![Extension::APP_DATA_DICTIONARY, Extension::LAST_RESORT_LEGACY, 0xff01],
+                extensions: vec![
+                    Extension::APP_DATA_DICTIONARY,
+                    Extension::LAST_RESORT_LEGACY,
+                    0xff01,
+                ],
                 proposals: vec![8, 9, 10],
                 credentials: vec![Credential::BASIC_TYPE],
             },
@@ -2262,12 +2389,13 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("kp_duplicate_sig_key_in_tree", TargetOp::CommitAdd, &kp_wire),
+            &["DuplicateKeyInTree"],
             ParityPolicy::AllReject,
         );
         count += 1;
     }
 
-    // 54. Commit adding KeyPackage that reuses an existing member's encryption_key (RFC 9420 §7.3!)
+    // 54. Commit adding KeyPackage reusing an existing member's encryption_key (RFC 9420 §7.3!)
     {
         let fix = LiveFixture::build(suite, next_salt());
         let existing_enc_key = fix.snap.tree.leaf(0).unwrap().encryption_key.clone();
@@ -2276,12 +2404,13 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_duplicate_enc_key_in_tree", TargetOp::CommitAdd, &kp_wire),
+            &["DuplicateKeyInTree"],
             ParityPolicy::AllReject,
         );
         count += 1;
     }
 
-    // 55. Commit with GroupContextExtensions introducing an unsupported extension type (0xFFEE)
+    // 55. Commit with GroupContextExtensions introducing an unsupported extension (WITH UpdatePath!)
     {
         let fix = LiveFixture::build(suite, next_salt());
         let mut rng = NegRng(55);
@@ -2292,7 +2421,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
                     extension_data: vec![1, 2, 3],
                 }]),
             ))],
-            path: None,
+            path: Some(fix.baseline_update_path()),
         };
         let content = FramedContent {
             group_id: fix.snap.group_context.group_id.clone(),
@@ -2304,6 +2433,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_gce_unsupported_extension", TargetOp::ProcessMessage, &wire),
+            &["UnsupportedExtension"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2315,7 +2445,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let mut rng = NegRng(56);
         let commit = Commit {
             proposals: vec![ProposalOrRef::Reference(vec![0xAB; cs.hash_len()])],
-            path: None,
+            path: Some(fix.baseline_update_path()),
         };
         let content = FramedContent {
             group_id: fix.snap.group_context.group_id.clone(),
@@ -2327,6 +2457,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         let wire = fix.sign_and_mac_public_msg(content, Some(vec![0u8; cs.hash_len()]), &mut rng);
         verify_outcome(
             &fix.eval_on_targets("commit_unknown_proposal_ref", TargetOp::ProcessMessage, &wire),
+            &["InvalidProposal"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2349,6 +2480,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_duplicate_extension_type", TargetOp::CommitAdd, &wire),
+            &["DuplicateExtension"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2365,6 +2497,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_wrong_site_extension_in_leaf", TargetOp::CommitAdd, &wire),
+            &["UnsupportedExtension", "InvalidExtension"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2382,6 +2515,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         });
         verify_outcome(
             &fix.eval_on_targets("kp_future_lifetime", TargetOp::CommitAdd, &wire),
+            &["ExpiredLifetime"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2430,7 +2564,12 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .to_bytes()
         .unwrap();
         verify_outcome(
-            &fix.eval_on_targets("ext_commit_duplicate_external_init", TargetOp::ProcessMessage, &wire),
+            &fix.eval_on_targets(
+                "ext_commit_duplicate_external_init",
+                TargetOp::ProcessMessage,
+                &wire,
+            ),
+            &["ExternalCommitError"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2455,6 +2594,7 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .unwrap();
         verify_outcome(
             &fix.eval_on_targets("group_info_invalid_signature", TargetOp::ExternalJoin, &wire),
+            &["InvalidSignature"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2465,17 +2605,18 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         suite,
         "welcome_bad_confirmation_tag",
         next_salt(),
+        &["InvalidMac"],
         ParityPolicy::AllReject,
-        |cs, sig_seed, gc, tree, added, _| {
+        |wf| {
             let mut rng = NegRng(0xBAD_7A6);
-            let mut init_secret = vec![0u8; cs.hash_len()];
-            let mut commit_secret = vec![0u8; cs.hash_len()];
-            let zero_psk = vec![0u8; cs.hash_len()];
+            let mut init_secret = vec![0u8; wf.cs.hash_len()];
+            let mut commit_secret = vec![0u8; wf.cs.hash_len()];
+            let zero_psk = vec![0u8; wf.cs.hash_len()];
             rng.fill_bytes(&mut init_secret);
             rng.fill_bytes(&mut commit_secret);
-            let gc_bytes = gc.to_bytes().unwrap();
+            let gc_bytes = wf.gc.to_bytes().unwrap();
             let epoch_secrets = EpochSecrets::derive::<RustCryptoProvider>(
-                cs,
+                wf.cs,
                 &init_secret,
                 &commit_secret,
                 &zero_psk,
@@ -2483,17 +2624,17 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
             )
             .unwrap();
             let mut bad_tag = rmls::key_schedule::compute_confirmation_tag::<RustCryptoProvider>(
-                cs,
+                wf.cs,
                 epoch_secrets.confirmation_key.as_slice(),
-                &gc.confirmed_transcript_hash,
+                &wf.gc.confirmed_transcript_hash,
             )
             .unwrap();
             bad_tag[0] ^= 0xFF;
             let mut gi = GroupInfo {
-                group_context: gc.clone(),
+                group_context: wf.gc.clone(),
                 extensions: vec![Extension {
                     extension_type: Extension::RATCHET_TREE,
-                    extension_data: tree.encode_wire().unwrap(),
+                    extension_data: wf.tree.encode_wire().unwrap(),
                 }],
                 confirmation_tag: bad_tag,
                 signer: 0,
@@ -2501,18 +2642,18 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
             };
             let tbs = gi.encode_tbs().unwrap();
             gi.signature = sign_with_label::<RustCryptoProvider>(
-                cs,
-                sig_seed,
+                wf.cs,
+                &wf.sig_seed,
                 b"GroupInfoTBS",
                 &tbs,
                 &mut rng,
             )
             .unwrap();
             let welcome = make_welcome::<RustCryptoProvider>(
-                cs,
+                wf.cs,
                 &gi,
                 &epoch_secrets,
-                added,
+                &wf.added_members,
                 0,
                 &[],
                 &[],
@@ -2530,105 +2671,14 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
     count += 1;
 
     // 63. PrivateMessage Commit (handshake ratchet) with NONZERO padding bytes (RFC 9420 §6.3.1!)
+    //     Built from a genuine PrivateMessage Commit (whose zero-padding control passed in Section 0c!)
     {
         let fix = LiveFixture::build(suite, next_salt());
-        let mut rng = NegRng(63);
-        let MlsMessage {
-            body: MlsMessageBody::PublicMessage(pm),
-            ..
-        } = MlsMessage::from_bytes(&fix.valid_commit_wire).unwrap()
-        else {
-            panic!("pm");
-        };
-        let auth = sign_framed_content::<RustCryptoProvider>(
-            cs,
-            WireFormat::PrivateMessage,
-            pm.content,
-            Some(&fix.snap.group_context),
-            pm.auth.confirmation_tag,
-            &fix.committer.sig_seed,
-            &mut rng,
-        )
-        .unwrap();
-        let (generation, gk, _plan) = fix
-            .snap
-            .secret_tree
-            .peek_send_key::<RustCryptoProvider>(fix.snap.own_leaf, ContentType::Commit)
-            .unwrap();
-        let mut reuse_guard = [0u8; 4];
-        rng.fill_bytes(&mut reuse_guard);
-        let nonce = apply_reuse_guard(gk.nonce.as_array(), &reuse_guard);
-        let mut pt = Writer::new();
-        auth.content.body.encode_body(&mut pt).unwrap();
-        auth.auth.encode_for(ContentType::Commit, &mut pt).unwrap();
-        pt.write_bytes(&[0x00, 0x01]); // NONZERO padding!
-        let mut content_aad = Writer::new();
-        content_aad
-            .write_opaque(&fix.snap.group_context.group_id)
-            .unwrap();
-        content_aad.write_u64(fix.snap.group_context.epoch);
-        ContentType::Commit.encode(&mut content_aad).unwrap();
-        content_aad.write_opaque(&[]).unwrap();
-        let ciphertext = RustCryptoProvider::aead_seal(
-            cs,
-            gk.key.as_slice(),
-            nonce.as_slice(),
-            content_aad.as_slice(),
-            pt.as_slice(),
-        )
-        .unwrap();
-        let sample_len = cs.hash_len().min(ciphertext.len());
-        let sample = &ciphertext[..sample_len];
-        let sd_key = rmls::crypto::expand_with_label::<RustCryptoProvider>(
-            cs,
-            fix.snap.epoch_secrets.sender_data_secret.as_slice(),
-            b"key",
-            sample,
-            cs.aead_key_len(),
-        )
-        .unwrap();
-        let sd_nonce = rmls::crypto::expand_with_label::<RustCryptoProvider>(
-            cs,
-            fix.snap.epoch_secrets.sender_data_secret.as_slice(),
-            b"nonce",
-            sample,
-            12,
-        )
-        .unwrap();
-        let mut sd_aad = Writer::new();
-        sd_aad
-            .write_opaque(&fix.snap.group_context.group_id)
-            .unwrap();
-        sd_aad.write_u64(fix.snap.group_context.epoch);
-        ContentType::Commit.encode(&mut sd_aad).unwrap();
-        let sd = SenderData {
-            leaf_index: fix.snap.own_leaf,
-            generation,
-            reuse_guard,
-        };
-        let encrypted_sender_data = RustCryptoProvider::aead_seal(
-            cs,
-            sd_key.as_slice(),
-            sd_nonce.as_slice(),
-            sd_aad.as_slice(),
-            &sd.to_bytes().unwrap(),
-        )
-        .unwrap();
-        let wire = MlsMessage {
-            version: ProtocolVersion::Mls10,
-            body: MlsMessageBody::PrivateMessage(Box::new(PrivateMessage {
-                group_id: fix.snap.group_context.group_id.clone(),
-                epoch: fix.snap.group_context.epoch,
-                content_type: ContentType::Commit,
-                authenticated_data: vec![],
-                encrypted_sender_data,
-                ciphertext,
-            })),
-        }
-        .to_bytes()
-        .unwrap();
+        let auth_com = extract_authentic_priv_commit_auth(&fix);
+        let wire = seal_private_message_with_padding(&fix, &auth_com, &[0x00, 0x01], 63);
         verify_outcome(
             &fix.eval_on_targets("priv_nonzero_padding_commit", TargetOp::ProcessMessage, &wire),
+            &["NonzeroPadding"],
             ParityPolicy::AllReject,
         );
         count += 1;
@@ -2639,8 +2689,6 @@ pub fn run_negative_differential_suite(suite: u16) -> usize {
         .map(|k| k.name())
         .collect::<Vec<_>>()
         .join("+");
-    println!(
-        "PASS negative differential suite={suite:#06x} cases={count} impls={impls}"
-    );
+    println!("PASS negative differential suite={suite:#06x} cases={count} impls={impls}");
     count
 }

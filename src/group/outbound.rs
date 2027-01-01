@@ -40,6 +40,11 @@ pub struct CommitOptions<'a> {
     /// ratchet tree out-of-band (e.g. via [`StagedCommit::export_ratchet_tree`] or
     /// [`Group::export_ratchet_tree`]). Defaults to `false` (embeds inline `ratchet_tree`).
     pub omit_welcome_ratchet_tree: bool,
+    /// When `true`, include an `UpdatePath` even when the committed proposals do not strictly
+    /// require one (e.g., Add-only commits for PCS / Welcome `path_secret` delivery,
+    /// RFC 9420 §12.4.1). Ignored when the commit carries a `ReInit` proposal (which forbids
+    /// an `UpdatePath`). Defaults to `false`.
+    pub force_path: bool,
 }
 
 impl<P: CryptoProvider> StagedCommit<P> {
@@ -404,6 +409,7 @@ impl<P: CryptoProvider> Group<P> {
             CommitOptions {
                 app_processor: processor,
                 omit_welcome_ratchet_tree: false,
+                force_path: false,
             },
             psk_lookup,
             rng,
@@ -455,7 +461,8 @@ impl<P: CryptoProvider> Group<P> {
         let mut new_private_keys = self.private_keys.clone();
         new_private_keys.retain_nodes(&new_tree);
 
-        let (update_path, commit_secret, path_secrets) = if applied.path_required {
+        let include_path = (applied.path_required || opts.force_path) && applied.reinit.is_none();
+        let (update_path, commit_secret, path_secrets) = if include_path {
             let cur_leaf = new_tree
                 .leaf(self.own_leaf)
                 .ok_or(Error::InvalidLeafNode)?
