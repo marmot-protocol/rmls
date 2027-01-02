@@ -18,26 +18,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: '1.101.0'
-          components: clippy
+          components: rustfmt, clippy
       - name: Verify zero proc-macros in rmls normal dependency tree
         run: |
           # Verify zero proc-macros on portable/aarch64 target (upstream curve25519-dalek uses
           # curve25519-dalek-derive only for x86_64 AVX2/IFMA SIMD attributes).
-          TREE="$(cargo tree -p rmls -e normal --target aarch64-unknown-linux-gnu --prefix depth)"
+          TREE="$(cargo tree --locked -p rmls -e normal --target aarch64-unknown-linux-gnu --prefix depth)"
           echo "$TREE"
           if echo "$TREE" | grep -E 'proc-macro|syn |quote |serde_derive|thiserror-impl|zeroize_derive'; then
             echo "FAIL: proc-macro crate leaked into rmls normal dependencies!"
             exit 1
           fi
-          HOST_TREE="$(cargo tree -p rmls -e normal --prefix depth)"
+          HOST_TREE="$(cargo tree --locked -p rmls -e normal --prefix depth)"
           if echo "$HOST_TREE" | grep -E 'serde_derive|tls_codec_derive|thiserror-impl|zeroize_derive'; then
             echo "FAIL: banned proc-macro crate leaked into rmls host dependencies!"
             exit 1
           fi
       - name: Clippy (-D warnings, --all-targets, default + libcrux-pq)
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo clippy --all-targets --features libcrux-pq -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --features libcrux-pq -- -D warnings
       - name: Verify reproducible cargo package list before & after fetching vectors
         run: |
           cargo package --locked --list > /tmp/pkg_clean.list
@@ -46,14 +46,43 @@ jobs:
           diff -u /tmp/pkg_clean.list /tmp/pkg_fetched.list
       - name: Test debug (default + libcrux-pq, incl. 256 KiB stack & PQ KATs)
         run: |
-          cargo test
-          cargo test --features libcrux-pq
+          cargo test --locked
+          cargo test --locked --features libcrux-pq
       - name: Test release (default + libcrux-pq, incl. 460 IETF vectors & 500/1000 PQ scale)
         run: |
-          cargo test --release
-          cargo test --release --features libcrux-pq
+          cargo test --locked --release
+          cargo test --locked --release --features libcrux-pq
       - name: Build Criterion benchmark target
-        run: cargo bench --no-run --features libcrux-pq
+        run: cargo bench --locked --no-run --features libcrux-pq
+
+  reproducible-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: '1.101.0'
+          components: rustfmt, clippy
+      - name: Verify rust-toolchain.toml matches CI, release, audit, and Docker pins
+        run: |
+          PIN="$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml | head -n 1)"
+          test -n "$PIN"
+          rustc --version | grep -q "^rustc ${PIN} "
+          grep -q "toolchain: '${PIN}'" .github/workflows/ci.yml
+          grep -q "toolchain: '${PIN}'" .github/workflows/release.yml
+          grep -q "toolchain: '${PIN}'" .github/workflows/audit.yml
+          grep -q "^ARG RUST_VERSION=${PIN}$" docker/reproducible.Dockerfile
+          # Ensure no other stable toolchain pin in ci.yml (besides MSRV 1.89.0) drifted.
+          DRIFT="$(grep -E "toolchain: '[0-9]+\.[0-9]+\.[0-9]+'" .github/workflows/ci.yml | grep -v "'1.89.0'" | grep -v "'${PIN}'" || true)"
+          if [ -n "$DRIFT" ]; then
+            echo "FAIL: drifted Rust toolchain pin in .github/workflows/ci.yml:"
+            echo "$DRIFT"
+            exit 1
+          fi
+      - name: Run adversarial dual-path reproducible build verification
+        run: ./scripts/verify-reproducible-build.sh
 
   msrv:
     runs-on: ubuntu-latest
