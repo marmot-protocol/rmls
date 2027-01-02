@@ -250,6 +250,12 @@ for name in sorted(os.listdir(out_dir)):
                     )
                 if m.mtime != epoch:
                     errors.append(f"{name}:{m.name}: mtime={m.mtime}, expected {epoch}")
+                if m.isdir() and m.mode != 0o755:
+                    errors.append(f"{name}:{m.name}: dir mode={oct(m.mode)}, expected 0o755")
+                elif m.isreg() and m.mode not in (0o644, 0o755):
+                    errors.append(f"{name}:{m.name}: file mode={oct(m.mode)}, expected 0o644 or 0o755")
+                elif m.issym() and m.mode != 0o777:
+                    errors.append(f"{name}:{m.name}: symlink mode={oct(m.mode)}, expected 0o777")
 
 if errors:
     for err in errors:
@@ -330,25 +336,39 @@ else:
 
 if crate_only:
     expected = {k: v for k, v in expected.items() if k.endswith(".crate")}
+    rebuilt_cmp = {k: v for k, v in rebuilt.items() if k.endswith(".crate")}
     if not expected:
         raise SystemExit("FAIL: --crate-only requested, but no .crate entry found in --against target")
+else:
+    rebuilt_cmp = rebuilt
 
 mismatches = []
-missing = []
+missing_from_rebuild = []
+missing_from_expected = []
+
 for fname, exp_digest in sorted(expected.items()):
-    if fname not in rebuilt:
-        missing.append(fname)
-    elif rebuilt[fname] != exp_digest:
-        mismatches.append((fname, exp_digest, rebuilt[fname]))
+    if fname not in rebuilt_cmp:
+        missing_from_rebuild.append(fname)
+    elif rebuilt_cmp[fname] != exp_digest:
+        mismatches.append((fname, exp_digest, rebuilt_cmp[fname]))
+
+for fname in sorted(rebuilt_cmp):
+    if fname not in expected:
+        missing_from_expected.append(fname)
 
 if mismatches:
     for fname, exp, got in mismatches:
         print(f"FAIL: SHA-256 mismatch for {fname}:\n  expected: {exp}\n  rebuilt:  {got}", file=sys.stderr)
     sys.exit(1)
 
-if missing:
-    print(f"FAIL: artifacts present in {against_path} were not produced on this host: {', '.join(missing)}", file=sys.stderr)
-    print("Hint: .rlib artifacts are target-specific; use docker/reproducible.Dockerfile for Linux x86_64/arm64 matching, or pass --crate-only to verify the platform-independent .crate archive.", file=sys.stderr)
+if missing_from_rebuild:
+    print(f"FAIL: artifacts present in {against_path} were not produced on this host: {', '.join(missing_from_rebuild)}", file=sys.stderr)
+    print("Hint: .rlib artifacts are target-specific; use docker/reproducible.Dockerfile for Linux x86_64/arm64 matching, or pass --crate-only to verify the .crate archive.", file=sys.stderr)
+    sys.exit(1)
+
+if missing_from_expected:
+    print(f"FAIL: incomplete manifest in {against_path}; missing rebuilt artifact(s): {', '.join(missing_from_expected)}", file=sys.stderr)
+    print("Hint: pass --crate-only to verify only the .crate entry.", file=sys.stderr)
     sys.exit(1)
 
 print(f"PASS: all {len(expected)} expected artifact(s) match byte-for-byte against {against_path}.")

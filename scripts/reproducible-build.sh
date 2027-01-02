@@ -62,7 +62,10 @@ mkdir -p "$CARGO_HOME_EFF"
 CARGO_HOME_PHYS="$(cd "$CARGO_HOME_EFF" && pwd -P)"
 SYSROOT="$(rustc --print sysroot)"
 SYSROOT_PHYS="$(cd "$SYSROOT" && pwd -P)"
-HOME_PHYS="$(cd "$HOME" && pwd -P)"
+HOME_PHYS=""
+if [[ -n "${HOME:-}" && -d "$HOME" ]]; then
+    HOME_PHYS="$(cd "$HOME" && pwd -P)"
+fi
 
 # Neutralize ambient locale, timezone, and incremental build state.
 export SOURCE_DATE_EPOCH
@@ -86,9 +89,11 @@ build_encoded_rustflags() {
     local -a flags=()
 
     # Order from broadest prefix to most specific; rustc applies the last match.
-    flags+=("--remap-path-prefix=${HOME}=/builder")
-    if [[ "$HOME_PHYS" != "$HOME" ]]; then
-        flags+=("--remap-path-prefix=${HOME_PHYS}=/builder")
+    if [[ -n "${HOME:-}" ]]; then
+        flags+=("--remap-path-prefix=${HOME}=/builder")
+        if [[ -n "$HOME_PHYS" && "$HOME_PHYS" != "$HOME" ]]; then
+            flags+=("--remap-path-prefix=${HOME_PHYS}=/builder")
+        fi
     fi
     if [[ -n "${RUSTUP_HOME:-}" ]]; then
         flags+=("--remap-path-prefix=${RUSTUP_HOME}=/rustup")
@@ -137,11 +142,14 @@ build_encoded_rustflags() {
 
 echo "=== Reproducible Build: rmls ${VERSION} (${TARGET}, rustc ${EXPECTED_TOOLCHAIN}, SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}) ==="
 
+STAGE_DIR="$(mktemp -d "$WORK_TARGET/stage.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
 # 1. Build and canonicalize .crate source archive (OS- and VCS-independent).
 PKG_TARGET="$WORK_TARGET/pkg"
 cargo package --locked --no-verify ${OFFLINE_ARGS[@]+"${OFFLINE_ARGS[@]}"} --target-dir "$PKG_TARGET"
 RAW_CRATE="$PKG_TARGET/package/rmls-${VERSION}.crate"
-OUT_CRATE="$OUT_DIR/rmls-${VERSION}.crate"
+OUT_CRATE="$STAGE_DIR/rmls-${VERSION}.crate"
 
 python3 - "$RAW_CRATE" "$OUT_CRATE" "$SOURCE_DATE_EPOCH" <<'PY'
 import gzip
@@ -207,7 +215,7 @@ mkdir -p "$DEFAULT_TARGET"
 DEFAULT_TARGET_PHYS="$(cd "$DEFAULT_TARGET" && pwd -P)"
 CARGO_ENCODED_RUSTFLAGS="$(build_encoded_rustflags "$DEFAULT_TARGET" "$DEFAULT_TARGET_PHYS")" \
     cargo build --locked --release --lib ${OFFLINE_ARGS[@]+"${OFFLINE_ARGS[@]}"} --target-dir "$DEFAULT_TARGET"
-OUT_RLIB_DEFAULT="$OUT_DIR/librmls-${VERSION}-${TARGET}-default.rlib"
+OUT_RLIB_DEFAULT="$STAGE_DIR/librmls-${VERSION}-${TARGET}-default.rlib"
 cp "$DEFAULT_TARGET/release/librmls.rlib" "$OUT_RLIB_DEFAULT"
 
 # 3. Build deterministic release library: libcrux-pq backend.
@@ -216,10 +224,10 @@ mkdir -p "$LIBCRUX_TARGET"
 LIBCRUX_TARGET_PHYS="$(cd "$LIBCRUX_TARGET" && pwd -P)"
 CARGO_ENCODED_RUSTFLAGS="$(build_encoded_rustflags "$LIBCRUX_TARGET" "$LIBCRUX_TARGET_PHYS")" \
     cargo build --locked --release --lib --features libcrux-pq ${OFFLINE_ARGS[@]+"${OFFLINE_ARGS[@]}"} --target-dir "$LIBCRUX_TARGET"
-OUT_RLIB_LIBCRUX="$OUT_DIR/librmls-${VERSION}-${TARGET}-libcrux-pq.rlib"
+OUT_RLIB_LIBCRUX="$STAGE_DIR/librmls-${VERSION}-${TARGET}-libcrux-pq.rlib"
 cp "$LIBCRUX_TARGET/release/librmls.rlib" "$OUT_RLIB_LIBCRUX"
 
-# 4. Emit sorted SHA256SUMS alongside the artifacts.
+# 4. Emit sorted SHA256SUMS alongside the artifacts, then publish atomically to OUT_DIR.
 sha256_file() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1"
@@ -229,7 +237,7 @@ sha256_file() {
 }
 
 (
-    cd "$OUT_DIR"
+    cd "$STAGE_DIR"
     rm -f SHA256SUMS.tmp
     for artifact in \
         "librmls-${VERSION}-${TARGET}-default.rlib" \
@@ -239,6 +247,14 @@ sha256_file() {
     done
     mv SHA256SUMS.tmp SHA256SUMS
 )
+
+for f in \
+    "librmls-${VERSION}-${TARGET}-default.rlib" \
+    "librmls-${VERSION}-${TARGET}-libcrux-pq.rlib" \
+    "rmls-${VERSION}.crate" \
+    "SHA256SUMS"; do
+    mv "$STAGE_DIR/$f" "$OUT_DIR/$f"
+done
 
 echo "=== SHA256SUMS (${OUT_DIR}/SHA256SUMS) ==="
 cat "$OUT_DIR/SHA256SUMS"

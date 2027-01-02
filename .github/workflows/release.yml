@@ -20,10 +20,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: '1.101.0'
-          components: rustfmt, clippy
       - name: Verify tag matches Cargo.toml version
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -33,14 +29,16 @@ jobs:
             echo "FAIL: tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${VERSION} (expected ${EXPECTED_TAG})" >&2
             exit 1
           fi
-      - name: Verify rust-toolchain.toml matches pinned CI/Docker toolchain
+      - name: Verify rust-toolchain.toml matches pinned Docker toolchain
         run: |
           PIN="$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml | head -n 1)"
           test -n "$PIN"
-          rustc --version | grep -q "^rustc ${PIN} "
           grep -q "^ARG RUST_VERSION=${PIN}$" docker/reproducible.Dockerfile
-      - name: Build & prove bit-for-bit reproducibility (dual-path + leak scan)
-        run: ./scripts/verify-reproducible-build.sh --out dist
+      - name: Build & prove bit-for-bit reproducibility inside pinned OCI builder
+        run: |
+          docker build -f docker/reproducible.Dockerfile -t rmls-repro-release docker/
+          docker run --rm -v "$PWD:/workspace/rmls" rmls-repro-release \
+            ./scripts/verify-reproducible-build.sh --out /workspace/rmls/dist
       - name: Upload reproducible release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

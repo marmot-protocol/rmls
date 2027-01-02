@@ -50,13 +50,14 @@
             buildPhase = ''
               runHook preBuild
 
+              export HOME="$TMPDIR/home"
               export CARGO_HOME="$TMPDIR/cargo-home"
               export CARGO_TARGET_DIR="$TMPDIR/target"
               export RMLS_VENDOR_DIR="$TMPDIR/vendor"
               export RMLS_OFFLINE=1
               export SOURCE_DATE_EPOCH="${toString (self.lastModified or 0)}"
 
-              mkdir -p "$CARGO_HOME"
+              mkdir -p "$HOME" "$CARGO_HOME"
               cp -rL "${cargoVendorDir}" "$RMLS_VENDOR_DIR"
               chmod -R u+w "$RMLS_VENDOR_DIR"
               rm -rf "$RMLS_VENDOR_DIR/.cargo" "$RMLS_VENDOR_DIR/Cargo.lock"

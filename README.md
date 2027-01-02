@@ -152,15 +152,15 @@ fn example(
 ./scripts/fetch-vectors.sh
 
 # Lint + unit tests + 460 IETF vectors + PQ KATs + 256 KiB stack + 500/1000 PQ scale
-cargo clippy --all-targets --features libcrux-pq -- -D warnings
-cargo test --release
-cargo test --release --features libcrux-pq
+cargo clippy --locked --all-targets --features libcrux-pq -- -D warnings
+cargo test --locked --release
+cargo test --locked --release --features libcrux-pq
 
 # Formal verification (Lean 4 + 6 mutants + 3 TLA+ models + 4 mutants + live trace + 15 Kani proofs)
 ./scripts/check-formal.sh
 
 # Cross-implementation differential interop (set ZMLS_REPO=/path/to/zmls to also link zmls)
-cargo run --manifest-path interop/Cargo.toml --release
+cargo run --locked --manifest-path interop/Cargo.toml --release
 
 # Curated fuzz seed replay + coverage assertions (both backends)
 ./scripts/fuzz-replay.sh
