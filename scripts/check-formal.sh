@@ -111,7 +111,7 @@ echo "PASS: TLC specifically caught all 4 injected mutations (NonzeroPadding bur
 
 echo "=== 5. Live Rust -> TLA+ Refinement Trace Validation ==="
 cp formal/tla/RmlsGroup.tla "$WORK_DIR/RmlsGroup.tla"
-RMLS_WRITE_TLA_TRACE="$WORK_DIR/RmlsLiveTrace.tla" cargo test --test audit_regressions export_and_validate_live_tla_trace --quiet
+RMLS_WRITE_TLA_TRACE="$WORK_DIR/RmlsLiveTrace.tla" cargo test --locked --test audit_regressions export_and_validate_live_tla_trace --quiet
 cat > "$WORK_DIR/RmlsLiveTrace.cfg" <<'EOF'
 SPECIFICATION Spec
 INVARIANT TraceInvariants

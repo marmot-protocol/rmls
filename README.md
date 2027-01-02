@@ -152,25 +152,29 @@ fn example(
 ./scripts/fetch-vectors.sh
 
 # Lint + unit tests + 460 IETF vectors + PQ KATs + 256 KiB stack + 500/1000 PQ scale
-cargo clippy --all-targets --features libcrux-pq -- -D warnings
-cargo test --release
-cargo test --release --features libcrux-pq
+cargo clippy --locked --all-targets --features libcrux-pq -- -D warnings
+cargo test --locked --release
+cargo test --locked --release --features libcrux-pq
 
 # Formal verification (Lean 4 + 6 mutants + 3 TLA+ models + 4 mutants + live trace + 15 Kani proofs)
 ./scripts/check-formal.sh
 
 # Cross-implementation differential interop (set ZMLS_REPO=/path/to/zmls to also link zmls)
-cargo run --manifest-path interop/Cargo.toml --release
+cargo run --locked --manifest-path interop/Cargo.toml --release
 
 # Curated fuzz seed replay + coverage assertions (both backends)
 ./scripts/fuzz-replay.sh
+
+# Adversarial dual-path reproducible build proof & zero leaked host paths
+./scripts/verify-reproducible-build.sh
 ```
 
 > **Note for downstream consumers:**
 > - **256 KiB debug stacks:** Cargo ignores `[profile.dev.package.*]` in dependency manifests. To run `rmls` on 256 KiB stacks in **debug** builds, add `[profile.dev.package.ml-kem] opt-level = 2`, `[profile.dev.package.ml-dsa] opt-level = 2`, and (if using `libcrux-pq`) `[profile.dev.package.libcrux-ml-kem] opt-level = 2` to your workspace root `Cargo.toml` (release builds work with default settings).
 > - **Published crate packaging:** `cargo package` excludes checkout-only external fixtures (`fixtures/ietf/`, `tests/ietf_vectors.rs`, `tests/fuzz_coverage_replay.rs`, `formal/`, `scripts/`) so published packages are deterministic and self-contained; run `./scripts/fetch-vectors.sh` and `./scripts/fuzz-replay.sh` from a source checkout.
 
-## Security & License
+## Security, Reproducibility & License
 
+- **Reproducible builds & SLSA provenance:** see [docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md) for deterministic local, Docker/Podman, Nix, and `gh attestation verify` instructions.
 - **Security disclosures:** see [SECURITY.md](SECURITY.md) for private vulnerability reporting and supported versions.
 - **License:** licensed under the [MIT License](LICENSE).

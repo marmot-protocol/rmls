@@ -18,26 +18,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: '1.101.0'
-          components: clippy
+          components: rustfmt, clippy
       - name: Verify zero proc-macros in rmls normal dependency tree
         run: |
           # Verify zero proc-macros on portable/aarch64 target (upstream curve25519-dalek uses
           # curve25519-dalek-derive only for x86_64 AVX2/IFMA SIMD attributes).
-          TREE="$(cargo tree -p rmls -e normal --target aarch64-unknown-linux-gnu --prefix depth)"
+          TREE="$(cargo tree --locked -p rmls -e normal --target aarch64-unknown-linux-gnu --prefix depth)"
           echo "$TREE"
           if echo "$TREE" | grep -E 'proc-macro|syn |quote |serde_derive|thiserror-impl|zeroize_derive'; then
             echo "FAIL: proc-macro crate leaked into rmls normal dependencies!"
             exit 1
           fi
-          HOST_TREE="$(cargo tree -p rmls -e normal --prefix depth)"
+          HOST_TREE="$(cargo tree --locked -p rmls -e normal --prefix depth)"
           if echo "$HOST_TREE" | grep -E 'serde_derive|tls_codec_derive|thiserror-impl|zeroize_derive'; then
             echo "FAIL: banned proc-macro crate leaked into rmls host dependencies!"
             exit 1
           fi
       - name: Clippy (-D warnings, --all-targets, default + libcrux-pq)
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo clippy --all-targets --features libcrux-pq -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --features libcrux-pq -- -D warnings
       - name: Verify reproducible cargo package list before & after fetching vectors
         run: |
           cargo package --locked --list > /tmp/pkg_clean.list
@@ -46,19 +46,72 @@ jobs:
           diff -u /tmp/pkg_clean.list /tmp/pkg_fetched.list
       - name: Test debug (default + libcrux-pq, incl. 256 KiB stack & PQ KATs)
         run: |
-          cargo test
-          cargo test --features libcrux-pq
+          cargo test --locked
+          cargo test --locked --features libcrux-pq
       - name: Test release (default + libcrux-pq, incl. 460 IETF vectors & 500/1000 PQ scale)
         run: |
-          cargo test --release
-          cargo test --release --features libcrux-pq
+          cargo test --locked --release
+          cargo test --locked --release --features libcrux-pq
       - name: Build Criterion benchmark target
-        run: cargo bench --no-run --features libcrux-pq
+        run: cargo bench --locked --no-run --features libcrux-pq
+
+  reproducible-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: '1.101.0'
+          components: rustfmt, clippy
+      - name: Verify rust-toolchain.toml matches CI, audit, and Docker pins (and MSRV/nightly overrides)
+        run: |
+          PIN="$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml | head -n 1)"
+          test -n "$PIN"
+          rustc --version | grep -q "^rustc ${PIN} "
+          grep -q "toolchain: '${PIN}'" .github/workflows/ci.yml
+          grep -q "toolchain: '${PIN}'" .github/workflows/audit.yml
+          grep -q "^ARG RUST_VERSION=${PIN}$" docker/reproducible.Dockerfile
+          grep -q "RUSTUP_TOOLCHAIN: '1.89.0'" .github/workflows/ci.yml
+          grep -q "RUSTUP_TOOLCHAIN: nightly" .github/workflows/ci.yml
+          grep -q "RUSTUP_TOOLCHAIN: nightly" .github/workflows/fuzz-nightly.yml
+          # Ensure no other stable toolchain pin in ci.yml (besides MSRV 1.89.0) drifted.
+          DRIFT="$(grep -E "toolchain: '[0-9]+\.[0-9]+\.[0-9]+'" .github/workflows/ci.yml | grep -v "'1.89.0'" | grep -v "'${PIN}'" || true)"
+          if [ -n "$DRIFT" ]; then
+            echo "FAIL: drifted Rust toolchain pin in .github/workflows/ci.yml:"
+            echo "$DRIFT"
+            exit 1
+          fi
+      - name: Run adversarial dual-path verification & auditor --against regression tests
+        run: |
+          ./scripts/verify-reproducible-build.sh --out target/ci-repro-native
+          ./scripts/verify-reproducible-build.sh --against target/ci-repro-native
+          ./scripts/verify-reproducible-build.sh --against target/ci-repro-native/SHA256SUMS --crate-only
+          # Negative test 1: incomplete manifest (crate-only) must fail full mode.
+          grep '\.crate$' target/ci-repro-native/SHA256SUMS > target/ci-repro-incomplete.sums
+          if ./scripts/verify-reproducible-build.sh --against target/ci-repro-incomplete.sums; then
+            echo "FAIL: full auditor mode accepted an incomplete SHA256SUMS!" >&2
+            exit 1
+          fi
+          # Negative test 2: tampered digest must fail.
+          sed 's/^0/X/; s/^[1-9a-f]/0/; s/^X/1/' target/ci-repro-native/SHA256SUMS > target/ci-repro-tampered.sums
+          if ./scripts/verify-reproducible-build.sh --against target/ci-repro-tampered.sums; then
+            echo "FAIL: auditor mode accepted a tampered SHA256SUMS!" >&2
+            exit 1
+          fi
+      - name: Verify pinned Docker builder reproduces native artifacts bit-for-bit
+        run: |
+          docker build -f docker/reproducible.Dockerfile -t rmls-repro-ci docker/
+          docker run --rm -v "$PWD:/workspace/rmls" rmls-repro-ci \
+            ./scripts/verify-reproducible-build.sh --against /workspace/rmls/target/ci-repro-native/SHA256SUMS
 
   msrv:
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: '1.89.0'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -66,6 +119,7 @@ jobs:
           toolchain: '1.89.0'
       - name: Check Rust 1.89 MSRV library targets (default + libcrux-pq)
         run: |
+          rustc --version | grep -q '^rustc 1\.89\.0 '
           cargo check --locked --lib
           cargo check --locked --lib --features libcrux-pq
 
@@ -104,11 +158,15 @@ jobs:
 
   fuzz-replay:
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+      - name: Verify nightly toolchain active (not overridden by rust-toolchain.toml)
+        run: rustc --version | grep -q 'nightly'
       - name: Install pinned cargo-fuzz (0.13.2)
         run: cargo install --locked cargo-fuzz --version 0.13.2
       - name: Replay curated fuzz corpora & coverage assertions (both backends)
@@ -117,7 +175,7 @@ jobs:
   interop:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -127,4 +185,4 @@ jobs:
         env:
           RMLS_INTEROP_ROUNDS: "15"
           RMLS_INTEROP_EPOCHS: "8"
-        run: cargo run --manifest-path interop/Cargo.toml --release
+        run: cargo run --locked --manifest-path interop/Cargo.toml --release

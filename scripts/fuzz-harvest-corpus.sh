@@ -19,7 +19,7 @@ rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
 
 echo "=== Running harvest_corpus example ==="
-cargo run --manifest-path "$REPO_ROOT/fuzz/Cargo.toml" --release --example harvest_corpus -- "$STAGE_DIR"
+cargo run --locked --manifest-path "$REPO_ROOT/fuzz/Cargo.toml" --release --example harvest_corpus -- "$STAGE_DIR"
 
 # Mirror existing real-crypto stateful regression seeds into fast stateful harvest staging
 if [[ -d "$REPO_ROOT/fuzz/corpus/fuzz_stateful_group" ]]; then
